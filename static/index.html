@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClipForge — AI Live Stream Clipper for Shorts &amp; Reels</title>
+  <meta name="description" content="Turn famous streamer live broadcasts and VODs into viral, platform-compliant YouTube Shorts and Instagram Reels with AI highlight detection, custom subtitle style prompts, and automated viral metadata." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f43f5e'/%3E%3Ccircle cx='11' cy='11' r='3' fill='none' stroke='white' stroke-width='2.4'/%3E%3Ccircle cx='11' cy='21' r='3' fill='none' stroke='white' stroke-width='2.4'/%3E%3Cpath d='M23 9L13.5 18.5M17 16L23 23M13.5 13.5L16 16' stroke='white' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Anton&family=Bebas+Neue&family=JetBrains+Mono:wght@400;500;600&family=Montserrat:wght@700;800;900&family=Oswald:wght@600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Poppins:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Studio Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" id="brand-logo">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="6" cy="6" r="3"></circle>
+              <circle cx="6" cy="18" r="3"></circle>
+              <line x1="20" y1="4" x2="8.12" y2="15.88"></line>
+              <line x1="14.47" y1="14.48" x2="20" y2="20"></line>
+              <line x1="8.12" y1="8.12" x2="12" y2="12"></line>
+            </svg>
+          </span>
+          <span class="brand-name">ClipForge</span>
+        </div>
+        <div class="topbar-divider"></div>
+        <div class="source-meta" id="source-meta">
+          <span class="source-title" id="source-title">Loading studio...</span>
+          <span class="source-sub" id="source-sub">—</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <button class="btn btn-primary-subtle" id="btn-open-ingest" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          New Stream / Upload
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <span class="ai-status" id="ai-mode-badge" title="Active AI engine">Local Signal AI</span>
+        <button class="btn btn-ghost" id="btn-open-settings" type="button">API Settings</button>
+        <button class="btn btn-accent" id="btn-quick-render" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          Render 9:16
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Studio Workspace -->
+    <main class="workspace">
+      <!-- Left Column: Ranked AI Highlight Clips -->
+      <aside class="rail-clips" aria-label="AI detected highlight clips">
+        <div class="panel-header">
+          <div>
+            <h1>AI Highlights</h1>
+            <span class="muted-xs" id="clips-count-label">0 moments ranked</span>
+          </div>
+          <button class="btn btn-xs btn-ghost" id="btn-export-all" type="button" title="Download all clips as ZIP">ZIP All</button>
+        </div>
+        <div class="clips-list" id="clips-list"></div>
+      </aside>
+
+      <!-- Center Column: Vertical 9:16 Live Preview + Timeline -->
+      <section class="stage-column" aria-label="Vertical clip preview stage">
+        <div class="stage-toolbar">
+          <div class="segmented" id="layout-switcher" role="group" aria-label="Vertical framing layout">
+            <button type="button" data-layout="split" class="seg-btn active">Split Cam</button>
+            <button type="button" data-layout="blur" class="seg-btn">Blur Fill</button>
+            <button type="button" data-layout="center" class="seg-btn">Center 9:16</button>
+          </div>
+          <div class="segmented" id="safezone-switcher" role="group" aria-label="Platform safe zone overlay">
+            <button type="button" data-overlay="none" class="seg-btn">Clean</button>
+            <button type="button" data-overlay="youtube" class="seg-btn active">YT Shorts</button>
+            <button type="button" data-overlay="instagram" class="seg-btn">IG Reels</button>
+          </div>
+        </div>
+
+        <div class="preview-wrap">
+          <div class="phone-stage" id="phone-stage">
+            <!-- Hidden real video element driving both canvas render and audio playback -->
+            <video id="source-video" playsinline preload="metadata" crossorigin="anonymous"></video>
+            <!-- Real-time 9:16 composited frame canvas -->
+            <canvas id="preview-canvas" width="540" height="960"></canvas>
+
+            <!-- Live Synced Viral Captions Overlay -->
+            <div class="caption-layer" id="caption-layer" aria-live="off">
+              <div class="caption-box" id="caption-box"></div>
+            </div>
+
+            <!-- YouTube Shorts Safe-Zone Guide Overlay -->
+            <div class="safezone-overlay safezone-youtube" id="safezone-youtube">
+              <div class="sz-top-fade">
+                <span class="sz-pill">Shorts</span>
+                <span class="sz-tag">Top UI Safe Zone</span>
+              </div>
+              <div class="sz-right-rail">
+                <div class="sz-icon"><span>👍</span><small>124K</small></div>
+                <div class="sz-icon"><span>💬</span><small>2.1K</small></div>
+                <div class="sz-icon"><span>↗</span><small>Share</small></div>
+                <div class="sz-icon"><span>↻</span><small>Remix</small></div>
+              </div>
+              <div class="sz-bottom-ui">
+                <div class="sz-handle">@YourClipChannel</div>
+                <div class="sz-desc" id="sz-yt-title">Clip title &amp; #Shorts appear here</div>
+                <div class="sz-audio">♪ Original audio · Streamer Highlight</div>
+              </div>
+            </div>
+
+            <!-- Instagram Reels Safe-Zone Guide Overlay -->
+            <div class="safezone-overlay safezone-instagram hidden" id="safezone-instagram">
+              <div class="sz-top-fade">
+                <span class="sz-pill">Reels</span>
+                <span class="sz-tag">IG Safe Zone</span>
+              </div>
+              <div class="sz-right-rail">
+                <div class="sz-icon"><span>♡</span><small>89K</small></div>
+                <div class="sz-icon"><span>💬</span><small>940</small></div>
+                <div class="sz-icon"><span>➤</span><small>Send</small></div>
+                <div class="sz-icon"><span>⋯</span></div>
+              </div>
+              <div class="sz-bottom-ui">
+                <div class="sz-handle">yourclippage · Follow</div>
+                <div class="sz-desc" id="sz-ig-caption">Reels hook caption &amp; credit line...</div>
+                <div class="sz-audio">♫ Original audio</div>
+              </div>
+            </div>
+
+            <!-- Click-to-play overlay hint -->
+            <button class="stage-play-overlay" id="stage-play-overlay" type="button" aria-label="Play or pause preview">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Playback & Trim Controls -->
+        <div class="transport-bar">
+          <button class="btn-icon" id="btn-play-pause" type="button" aria-label="Play or pause">
+            <svg id="icon-play" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <svg id="icon-pause" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" class="hidden"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+          </button>
+          <span class="timecode" id="timecode-display">00:00.0 / 00:00.0</span>
+          <div class="clip-trim-controls">
+            <span class="muted-xs">In</span>
+            <button class="btn-nudge" id="trim-start-minus" type="button">-1s</button>
+            <span class="mono-sm" id="trim-start-val">0.0s</span>
+            <button class="btn-nudge" id="trim-start-plus" type="button">+1s</button>
+            <span class="muted-xs" style="margin-left:8px;">Out</span>
+            <button class="btn-nudge" id="trim-end-minus" type="button">-1s</button>
+            <span class="mono-sm" id="trim-end-val">16.0s</span>
+            <button class="btn-nudge" id="trim-end-plus" type="button">+1s</button>
+          </div>
+          <button class="btn-icon" id="btn-mute" type="button" aria-label="Mute or unmute" title="Toggle mute">
+            <svg id="icon-vol" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+          </button>
+        </div>
+
+        <!-- Full-Stream Waveform Scrubber -->
+        <div class="timeline-card">
+          <div class="timeline-meta">
+            <span class="muted-xs">FULL STREAM ENERGY WAVEFORM</span>
+            <span class="muted-xs" id="timeline-active-range">Active clip: —</span>
+          </div>
+          <div class="waveform-wrap" id="waveform-wrap">
+            <canvas id="waveform-canvas" width="900" height="72"></canvas>
+            <div class="waveform-markers" id="waveform-markers"></div>
+            <div class="waveform-playhead" id="waveform-playhead"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Studio Inspector Tabs -->
+      <aside class="inspector" aria-label="Clip editor inspector">
+        <nav class="inspector-tabs" role="tablist">
+          <button type="button" role="tab" class="tab-btn active" data-tab="captions" id="tab-btn-captions">Captions</button>
+          <button type="button" role="tab" class="tab-btn" data-tab="copy" id="tab-btn-copy">Viral Copy</button>
+          <button type="button" role="tab" class="tab-btn" data-tab="compliance" id="tab-btn-compliance">
+            Compliance
+            <span class="tab-score" id="tab-compliance-dot">—</span>
+          </button>
+          <button type="button" role="tab" class="tab-btn" data-tab="export" id="tab-btn-export">Export</button>
+        </nav>
+
+        <div class="inspector-body">
+          <!-- TAB 1: Subtitle Style Prompt & Captions -->
+          <div class="tab-pane active" id="pane-captions">
+            <div class="field-group">
+              <label for="style-prompt-input" class="field-label">
+                <span>Subtitle Style Prompt</span>
+                <span class="muted-xs">Natural language</span>
+              </label>
+              <textarea id="style-prompt-input" class="textarea" rows="3" placeholder="e.g. Bold uppercase white text with electric yellow active word, heavy black outline, pop animation, 3 words per line, safe zone"></textarea>
+              <button class="btn btn-accent btn-full" id="btn-apply-prompt" type="button">Apply Style Prompt</button>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Viral Caption Presets</span>
+              <div class="preset-grid" id="preset-grid"></div>
+            </div>
+
+            <div class="field-group controls-grid">
+              <div>
+                <label for="ctrl-font" class="field-label-sm">Font</label>
+                <select id="ctrl-font" class="select">
+                  <option value="Anton">Anton (Impact)</option>
+                  <option value="Montserrat">Montserrat ExtraBold</option>
+                  <option value="Oswald">Oswald Bold</option>
+                  <option value="Bebas Neue">Bebas Neue</option>
+                  <option value="Poppins">Poppins Bold</option>
+                </select>
+              </div>
+              <div>
+                <label for="ctrl-animation" class="field-label-sm">Animation</label>
+                <select id="ctrl-animation" class="select">
+                  <option value="pop">Pop Scale</option>
+                  <option value="bounce">Bounce</option>
+                  <option value="karaoke">Karaoke Fill</option>
+                  <option value="fade">Smooth Fade</option>
+                  <option value="static">Static</option>
+                </select>
+              </div>
+              <div>
+                <label for="ctrl-casing" class="field-label-sm">Casing</label>
+                <select id="ctrl-casing" class="select">
+                  <option value="upper">UPPERCASE</option>
+                  <option value="title">Title Case</option>
+                  <option value="original">Original</option>
+                  <option value="lower">lowercase</option>
+                </select>
+              </div>
+              <div>
+                <label for="ctrl-wpl" class="field-label-sm">Words / Line</label>
+                <input id="ctrl-wpl" class="input" type="number" min="1" max="7" value="3" />
+              </div>
+              <div>
+                <label for="ctrl-accent-color" class="field-label-sm">Active Color</label>
+                <input id="ctrl-accent-color" class="color-input" type="color" value="#FACC15" />
+              </div>
+              <div>
+                <label for="ctrl-primary-color" class="field-label-sm">Base Color</label>
+                <input id="ctrl-primary-color" class="color-input" type="color" value="#FFFFFF" />
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="ctrl-pos-y" class="field-label-sm">
+                <span>Vertical Position (Safe Zone 22%–74%)</span>
+                <span class="mono-sm" id="ctrl-pos-y-val">68%</span>
+              </label>
+              <input id="ctrl-pos-y" class="range" type="range" min="18" max="86" value="68" />
+            </div>
+
+            <div class="field-group">
+              <label for="ctrl-font-size" class="field-label-sm">
+                <span>Caption Size</span>
+                <span class="mono-sm" id="ctrl-font-size-val">76px</span>
+              </label>
+              <input id="ctrl-font-size" class="range" type="range" min="44" max="96" value="76" />
+            </div>
+
+            <div class="field-group row-between">
+              <label class="checkbox-label">
+                <input type="checkbox" id="ctrl-box-bg" />
+                <span>Translucent background bar</span>
+              </label>
+            </div>
+
+            <div class="field-group">
+              <label for="transcript-editor" class="field-label">
+                <span>Clip Transcript (auto-synced)</span>
+                <button class="link-btn" id="btn-save-transcript" type="button">Sync captions</button>
+              </label>
+              <textarea id="transcript-editor" class="textarea" rows="4" placeholder="Edit spoken words to update live &amp; burned-in subtitles..."></textarea>
+            </div>
+          </div>
+
+          <!-- TAB 2: Viral Title, Hook & Description -->
+          <div class="tab-pane" id="pane-copy">
+            <div class="field-group">
+              <span class="field-label">Viral Copy Tone</span>
+              <div class="tone-chips" id="tone-chips">
+                <button type="button" class="chip active" data-tone="hype">Hype</button>
+                <button type="button" class="chip" data-tone="story">Story</button>
+                <button type="button" class="chip" data-tone="debate">Debate</button>
+                <button type="button" class="chip" data-tone="funny">Funny</button>
+                <button type="button" class="chip" data-tone="informative">Breakdown</button>
+              </div>
+              <div class="row-gap">
+                <input id="custom-angle-input" class="input" type="text" placeholder="Optional custom hook angle..." />
+                <button class="btn btn-primary-subtle" id="btn-regen-copy" type="button">Generate</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Hook Options (click to set)</span>
+              <div class="hook-list" id="hook-list"></div>
+            </div>
+
+            <div class="field-group">
+              <label for="yt-title-input" class="field-label">
+                <span>YouTube Shorts Title</span>
+                <span class="mono-sm" id="yt-title-count">0 / 100</span>
+              </label>
+              <div class="row-gap">
+                <input id="yt-title-input" class="input" type="text" maxlength="100" />
+                <button class="btn btn-xs btn-ghost" data-copy="yt-title-input" type="button">Copy</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="yt-desc-input" class="field-label">
+                <span>YouTube Description (includes credit)</span>
+                <button class="link-btn" data-copy="yt-desc-input" type="button">Copy</button>
+              </label>
+              <textarea id="yt-desc-input" class="textarea" rows="5"></textarea>
+            </div>
+
+            <div class="field-group">
+              <label for="ig-caption-input" class="field-label">
+                <span>Instagram Reels Caption</span>
+                <span class="mono-sm" id="ig-cap-count">0 / 2200</span>
+              </label>
+              <textarea id="ig-caption-input" class="textarea" rows="5"></textarea>
+              <div class="row-between" style="margin-top:6px;">
+                <span class="muted-xs" id="ig-tag-count">0 hashtags (≤5 ideal)</span>
+                <button class="btn btn-xs btn-ghost" data-copy="ig-caption-input" type="button">Copy Caption</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <button class="btn btn-ghost btn-full" id="btn-save-copy" type="button">Save Metadata &amp; Re-Check Compliance</button>
+            </div>
+          </div>
+
+          <!-- TAB 3: YouTube & Instagram Compliance Audit -->
+          <div class="tab-pane" id="pane-compliance">
+            <div class="compliance-scores">
+              <div class="score-card">
+                <span class="score-platform">YouTube Shorts</span>
+                <div class="score-row">
+                  <strong class="score-num" id="yt-comp-score">—</strong>
+                  <span class="status-badge" id="yt-comp-status">Checking</span>
+                </div>
+                <div class="score-bar"><div class="score-fill" id="yt-comp-bar"></div></div>
+              </div>
+              <div class="score-card">
+                <span class="score-platform">Instagram Reels</span>
+                <div class="score-row">
+                  <strong class="score-num" id="ig-comp-score">—</strong>
+                  <span class="status-badge" id="ig-comp-status">Checking</span>
+                </div>
+                <div class="score-bar"><div class="score-fill" id="ig-comp-bar"></div></div>
+              </div>
+            </div>
+
+            <button class="btn btn-accent btn-full" id="btn-autofix" type="button" style="margin-bottom:14px;">
+              Auto-Fix Compliance Issues
+            </button>
+
+            <div class="policy-note">
+              <strong>Reused Content Reminder:</strong> When clipping famous streamers, confirm creator clipping permission (or whitelist program) and add original commentary/reaction framing before monetizing on YouTube Partner Program or Instagram.
+            </div>
+
+            <div class="compliance-list" id="compliance-list"></div>
+          </div>
+
+          <!-- TAB 4: Render, Download & Publish -->
+          <div class="tab-pane" id="pane-export">
+            <div class="export-card">
+              <h3>Vertical 9:16 Render</h3>
+              <p class="muted-sm">FFmpeg cuts this highlight, applies <strong id="export-layout-label">split</strong> framing, normalizes audio to <code>-14 LUFS</code>, and burns styled ASS subtitles into a <code>1080×1920</code> H.264 MP4.</p>
+              <button class="btn btn-accent btn-full" id="btn-render-clip" type="button">Render 1080×1920 MP4</button>
+              <div class="render-status hidden" id="render-status"></div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Download Assets</span>
+              <div class="download-grid">
+                <a class="btn btn-ghost btn-download" id="dl-mp4" href="#" download>Video (.mp4)</a>
+                <a class="btn btn-ghost btn-download" id="dl-srt" href="#" download>Subtitles (.srt)</a>
+                <a class="btn btn-ghost btn-download" id="dl-ass" href="#" download>Styled (.ass)</a>
+                <a class="btn btn-ghost btn-download" id="dl-json" href="#" download>Copy Pack (.json)</a>
+              </div>
+            </div>
+
+            <div class="export-card">
+              <div class="row-between">
+                <h3>YouTube Shorts Publish</h3>
+                <span class="status-badge warn" id="yt-api-badge">Manual Ready</span>
+              </div>
+              <p class="muted-xs">Upload via YouTube Data API v3 once OAuth credentials are added in API Settings.</p>
+              <div class="row-gap" style="margin-top:8px;">
+                <select id="yt-privacy" class="select" style="width:120px;">
+                  <option value="private">Private</option>
+                  <option value="unlisted">Unlisted</option>
+                  <option value="public">Public</option>
+                </select>
+                <button class="btn btn-primary-subtle flex-1" id="btn-pub-yt" type="button">Publish Short</button>
+              </div>
+            </div>
+
+            <div class="export-card">
+              <div class="row-between">
+                <h3>Instagram Reels Publish</h3>
+                <span class="status-badge warn" id="ig-api-badge">Manual Ready</span>
+              </div>
+              <p class="muted-xs">Meta Graph API requires a public HTTPS URL for the rendered MP4.</p>
+              <input id="ig-public-url" class="input" type="url" placeholder="https://your-bucket.com/clip.mp4" style="margin-top:8px;" />
+              <button class="btn btn-primary-subtle btn-full" id="btn-pub-ig" type="button" style="margin-top:8px;">Publish Reel</button>
+            </div>
+
+            <div class="publish-feedback hidden" id="publish-feedback"></div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Ingest Modal: Live/VOD URL, Upload, or Demo -->
+  <div class="modal-backdrop hidden" id="modal-ingest" role="dialog" aria-modal="true" aria-labelledby="ingest-modal-title">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="ingest-modal-title">Load Stream Source</h2>
+        <button class="btn-icon" id="close-ingest" type="button" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="ingest-section">
+          <h3>From Live Stream / VOD URL</h3>
+          <p class="muted-xs">Supports Twitch VODs/clips, YouTube streams/videos, and Kick via <code>yt-dlp</code>.</p>
+          <input id="ingest-url-input" class="input" type="url" placeholder="https://www.twitch.tv/videos/... or https://www.youtube.com/watch?v=..." />
+          <div class="controls-grid" style="margin-top:8px;">
+            <div>
+              <label for="ingest-streamer-input" class="field-label-sm">Streamer Name (for credit)</label>
+              <input id="ingest-streamer-input" class="input" type="text" placeholder="e.g. KaiCenat / TenZ" />
+            </div>
+            <div>
+              <label for="ingest-clip-count" class="field-label-sm">Highlight Clips</label>
+              <input id="ingest-clip-count" class="input" type="number" min="1" max="10" value="4" />
+            </div>
+          </div>
+          <button class="btn btn-accent btn-full" id="btn-ingest-url" type="button" style="margin-top:10px;">Fetch &amp; AI Clip Stream</button>
+        </div>
+
+        <div class="modal-divider">OR</div>
+
+        <div class="ingest-section">
+          <h3>Upload Local Video File</h3>
+          <input id="ingest-file-input" class="input" type="file" accept=".mp4,.mov,.mkv,.webm,.avi" />
+          <input id="ingest-upload-streamer" class="input" type="text" placeholder="Streamer name for attribution credit" style="margin-top:8px;" />
+          <button class="btn btn-primary-subtle btn-full" id="btn-ingest-upload" type="button" style="margin-top:10px;">Upload &amp; Detect Highlights</button>
+        </div>
+
+        <div class="modal-divider">OR</div>
+
+        <button class="btn btn-ghost btn-full" id="btn-load-demo" type="button">Load Built-In Demo Stream VOD (Instant)</button>
+        <div class="ingest-status hidden" id="ingest-status"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal: Optional AI & Publishing APIs -->
+  <div class="modal-backdrop hidden" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="settings-modal-title">API &amp; Publishing Settings</h2>
+        <button class="btn-icon" id="close-settings" type="button" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted-xs" style="margin-bottom:12px;">ClipForge works fully offline with Local Signal AI. Add optional keys below to upgrade viral copywriting with Gemini/OpenAI or enable direct Shorts/Reels API publishing. Saved locally to <code>.env</code>.</p>
+        <div class="field-group">
+          <label class="field-label-sm" for="set-gemini">Gemini API Key</label>
+          <input id="set-gemini" class="input" type="password" placeholder="Leave blank to keep current" />
+        </div>
+        <div class="field-group">
+          <label class="field-label-sm" for="set-openai">OpenAI API Key</label>
+          <input id="set-openai" class="input" type="password" placeholder="Leave blank to keep current" />
+        </div>
+        <div class="field-group controls-grid">
+          <div>
+            <label class="field-label-sm" for="set-yt-id">YouTube Client ID</label>
+            <input id="set-yt-id" class="input" type="password" placeholder="Optional" />
+          </div>
+          <div>
+            <label class="field-label-sm" for="set-yt-secret">YouTube Client Secret</label>
+            <input id="set-yt-secret" class="input" type="password" placeholder="Optional" />
+          </div>
+        </div>
+        <div class="field-group">
+          <label class="field-label-sm" for="set-yt-refresh">YouTube Refresh Token</label>
+          <input id="set-yt-refresh" class="input" type="password" placeholder="Optional" />
+        </div>
+        <div class="field-group controls-grid">
+          <div>
+            <label class="field-label-sm" for="set-ig-token">Instagram Access Token</label>
+            <input id="set-ig-token" class="input" type="password" placeholder="Optional" />
+          </div>
+          <div>
+            <label class="field-label-sm" for="set-ig-user">Instagram User ID</label>
+            <input id="set-ig-user" class="input" type="text" placeholder="Optional" />
+          </div>
+        </div>
+        <button class="btn btn-accent btn-full" id="btn-save-settings" type="button">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

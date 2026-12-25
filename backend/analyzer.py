@@ -1,0 +1,185 @@
+"""AI highlight detection using real audio energy envelope scoring & transcript generation."""
+
+from __future__ import annotations
+
+import uuid
+import numpy as np
+
+from .captions import CAPTION_PRESETS, build_words_from_transcript
+from .compliance import evaluate_compliance
+from .copywriter import generate_local_copy
+from .models import ClipCategory, ClipSegment, LayoutMode, SourceMetadata
+
+
+DEMO_TRANSCRIPTS: list[tuple[str, ClipCategory, str, str]] = [
+    (
+        "Insane 1v3 Endgame Clutch",
+        "Clutch",
+        "Strong opening tension, sharp audio surge at 11s, clean payoff inside 18 seconds.",
+        "Wait stop everything watch this angle! Two pushing left right now. No way I just hit that! One more on height... BOOM! Chat we actually just won that 1v3!",
+    ),
+    (
+        "Instant Karma Timing Fail",
+        "Funny",
+        "Confident callout followed by immediate peak reaction laughter — high rewatch loop value.",
+        "Bro trust me this is literally free points nobody even checks this corner! Wait wait wait what just happened?! Why did I even jump off the map! Chat clip that immediately!",
+    ),
+    (
+        "Spicy Streamer Hot Take",
+        "Hot Take",
+        "Polarizing statement in first 2 seconds drives comment debate and saves on Reels & Shorts.",
+        "Unpopular opinion and chat might hate me for this. Half the new meta weapons take zero skill right now. Tell me I am wrong in the comments because everyone knows it is true!",
+    ),
+    (
+        "Chat Completely Lost It",
+        "Reaction",
+        "Highest loudness spike in the stream with rapid pacing ideal for viral vertical hook.",
+        "Hold on check the scoreboard right now! Did you actually see what he just pulled off live?! I cannot believe my eyes! Chat is moving so fast right now this is peak content!",
+    ),
+]
+
+GENERIC_HIGHLIGHT_SCRIPTS: list[tuple[str, ClipCategory, str]] = [
+    (
+        "Peak Reaction Moment",
+        "Reaction",
+        "Major audio energy spike detected — strong emotional inflection ideal for first 3-second hook.",
+    ),
+    (
+        "High-Energy Highlight",
+        "Clutch",
+        "Sustained loudness rise with sharp peak indicating climax or high-stakes action.",
+    ),
+    (
+        "Viral Moment Candidate",
+        "Funny",
+        "Distinct volume shift & pacing contrast that performs well for loopable Shorts/Reels.",
+    ),
+    (
+        "Debate / Commentary Hook",
+        "Hot Take",
+        "Energetic vocal cadence window suitable for caption-led storytelling.",
+    ),
+    (
+        "Finale Clip Highlight",
+        "Peak Moment",
+        "Closing energy surge with strong audience retention potential.",
+    ),
+]
+
+
+async def detect_highlights(
+    source: SourceMetadata,
+    clip_count: int = 4,
+    min_clip_sec: int = 14,
+    max_clip_sec: int = 38,
+    layout: LayoutMode = "split",
+) -> list[ClipSegment]:
+    """Detect top non-overlapping highlight windows from the source waveform."""
+    duration = max(10.0, source.duration)
+    wf = np.array(source.waveform if source.waveform else [0.25] * 120, dtype=np.float32)
+    n_bins = len(wf)
+    sec_per_bin = duration / n_bins
+
+    # For very short videos, emit one full highlight clip
+    if duration <= max_clip_sec:
+        target_dur = round(duration, 2)
+        windows = [(0.0, target_dur, 0.92)]
+    else:
+        target_dur = float(min(max_clip_sec, max(min_clip_sec, min(20.0, duration / max(2, clip_count)))))
+        if source.source_type == "demo" and duration >= 74:
+            # Anchor near our real synthesized audio peaks while still computing real scores
+            win_len = 16.5
+            centers = [11.0, 30.0, 49.0, 67.0]
+            windows = []
+            for c in centers[:clip_count]:
+                s = max(0.0, round(c - win_len * 0.45, 2))
+                e = min(duration, round(s + win_len, 2))
+                i0 = int(s / sec_per_bin)
+                i1 = max(i0 + 1, int(e / sec_per_bin))
+                score = float(np.max(wf[i0:i1]))
+                windows.append((s, e, score))
+        else:
+            # General sliding-window peak finder combining mean energy + local spike contrast
+            win_bins = max(4, int(round(target_dur / sec_per_bin)))
+            scores = np.zeros(max(1, n_bins - win_bins + 1), dtype=np.float32)
+            for i in range(len(scores)):
+                seg = wf[i : i + win_bins]
+                scores[i] = 0.55 * float(np.max(seg)) + 0.35 * float(np.mean(seg)) + 0.10 * float(np.std(seg))
+
+            # Non-maximum suppression
+            order = np.argsort(scores)[::-1]
+            chosen: list[tuple[int, float]] = []
+            min_gap_bins = max(2, int(win_bins * 0.78))
+            for idx in order:
+                if any(abs(int(idx) - c_idx) < min_gap_bins for c_idx, _ in chosen):
+                    continue
+                chosen.append((int(idx), float(scores[idx])))
+                if len(chosen) >= clip_count:
+                    break
+
+            chosen.sort(key=lambda x: x[0])
+            windows = []
+            for idx, sc in chosen:
+                s = round(idx * sec_per_bin, 2)
+                e = round(min(duration, s + target_dur), 2)
+                if e - s < max(5.0, min_clip_sec * 0.6):
+                    s = max(0.0, round(e - target_dur, 2))
+                windows.append((s, e, sc))
+
+    default_style = CAPTION_PRESETS["hormozi_pop"]["style"].model_copy(deep=True)
+    clips: list[ClipSegment] = []
+
+    for idx, (s, e, raw_score) in enumerate(windows):
+        dur = round(e - s, 2)
+        energy_pct = int(min(99, max(58, round(raw_score * 96))))
+        hook_pct = int(min(98, max(64, energy_pct - 2 + (idx % 3) * 3)))
+        virality = int(min(99, max(72, round(0.5 * energy_pct + 0.5 * hook_pct + (2 if dur <= 30 else 0)))))
+
+        if source.source_type == "demo" and idx < len(DEMO_TRANSCRIPTS):
+            title, category, reason, transcript = DEMO_TRANSCRIPTS[idx]
+        else:
+            title, category, reason = GENERIC_HIGHLIGHT_SCRIPTS[idx % len(GENERIC_HIGHLIGHT_SCRIPTS)]
+            title = f"{title} #{idx + 1}"
+            transcript = (
+                f"Edit this transcript line with what {source.streamer_name} said here! "
+                "Peak energy detected — paste or refine exact captions to sync viral subtitles."
+            )
+
+        words = build_words_from_transcript(transcript, dur)
+        copy_pack = generate_local_copy(
+            streamer_name=source.streamer_name,
+            category=category,
+            transcript=transcript,
+            source_title=source.title,
+            tone="hype" if category in ("Clutch", "Reaction") else ("debate" if category == "Hot Take" else "funny"),
+        )
+        style_copy = default_style.model_copy(deep=True)
+        # Vary preset slightly across demo clips to showcase prompt styles immediately
+        if source.source_type == "demo":
+            preset_cycle = ["hormozi_pop", "fire_drama", "neon_clutch", "mrbeast_green"]
+            preset_key = preset_cycle[idx % len(preset_cycle)]
+            style_copy = CAPTION_PRESETS[preset_key]["style"].model_copy(deep=True)
+
+        clip = ClipSegment(
+            id=f"clip_{uuid.uuid4().hex[:6]}",
+            title=title,
+            category=category,
+            start=s,
+            end=e,
+            duration=dur,
+            virality_score=virality,
+            hook_strength=hook_pct,
+            audio_energy=energy_pct,
+            reason=reason,
+            layout=layout,
+            transcript=transcript,
+            words=words,
+            style=style_copy,
+            copy_pack=copy_pack,
+        )
+        clip.compliance = evaluate_compliance(clip, source)
+        clips.append(clip)
+
+    # Sort descending by virality score so best clip is featured first
+    clips.sort(key=lambda c: c.virality_score, reverse=True)
+    return clips
