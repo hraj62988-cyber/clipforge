@@ -13,8 +13,9 @@ if not exist ".venv" (
   python -m venv .venv
 )
 call .venv\Scripts\activate.bat
-echo Installing dependencies...
+echo Installing/updating dependencies...
 pip install -q -r requirements.txt
+pip install -q -U yt-dlp >nul 2>nul
 echo Starting ClipForge at http://127.0.0.1:8080 ...
 start "" "http://127.0.0.1:8080"
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8080

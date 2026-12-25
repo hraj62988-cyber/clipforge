@@ -268,9 +268,8 @@ def ingest_from_url(
     proj_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(proj_dir / "source.%(ext)s")
 
-    def _attempt_download(extra_opts: dict, fmt: str) -> dict:
+    def _attempt_download(extra_opts: dict, fmt: Optional[str]) -> dict:
         ydl_opts = {
-            "format": fmt,
             "merge_output_format": "mp4",
             "outtmpl": out_template,
             "noplaylist": True,
@@ -280,41 +279,51 @@ def ingest_from_url(
             "retries": 5,
             "fragment_retries": 5,
             "concurrent_fragment_downloads": 4,
-            "max_filesize": 350 * 1024 * 1024,
             "socket_timeout": 25,
             **extra_opts,
         }
+        if fmt:
+            ydl_opts["format"] = fmt
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             return ydl.extract_info(url, download=True)
 
-    # IMPORTANT: Do NOT pass download_ranges to yt-dlp for normal VOD/video links —
-    # it forces FFmpeg to pull signed URLs directly and frequently fails with HTTP 403
-    # (exit code 3436169992) on Windows. Instead download via yt-dlp natively, then trim locally.
-    attempts = [
-        ({}, "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best"),
-        ({"extractor_args": {"youtube": {"player_client": ["android", "web"]}}}, "best[height<=720][ext=mp4]/best[height<=720]/best"),
-        ({"extractor_args": {"youtube": {"player_client": ["ios", "web"]}}}, "best[ext=mp4]/best"),
+    # IMPORTANT:
+    # 1. Do NOT pass download_ranges to yt-dlp for VOD/video links — it makes FFmpeg pull
+    #    signed URLs directly and frequently fails with HTTP 403 (exit code 3436169992).
+    # 2. Do NOT set max_filesize — long VODs exceed it and trigger "Requested format is not available".
+    # 3. Include bestvideo+bestaudio on fallbacks so YouTube DASH-only streams download cleanly.
+    h264_1080 = (
+        "bestvideo[vcodec^=avc1][height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+    )
+    h264_720 = (
+        "bestvideo[vcodec^=avc1][height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+    )
+    attempts: list[tuple[str, dict, Optional[str]]] = [
+        ("default", {}, h264_1080),
+        ("visionos", {"extractor_args": {"youtube": {"player_client": ["visionos"]}}}, h264_1080),
+        ("android_vr", {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}}, h264_720),
+        ("auto", {"extractor_args": {"youtube": {"player_client": ["tv", "web"]}}}, None),
     ]
     info = None
-    last_err = None
-    for extra, fmt in attempts:
+    errors: list[str] = []
+    for label, extra, fmt in attempts:
         for old in proj_dir.glob("source.*"):
             old.unlink(missing_ok=True)
         try:
             info = _attempt_download(extra, fmt)
             break
         except Exception as exc:
-            last_err = _strip_ansi(str(exc))
+            errors.append(f"[{label}] {_strip_ansi(str(exc))}")
 
     if info is None:
-        hint = ""
-        if last_err and ("403" in last_err or "3436169992" in last_err or "forbidden" in last_err.lower()):
-            hint = (
-                " — The platform blocked direct media fetch (HTTP 403). "
-                "Try updating yt-dlp (`pip install -U yt-dlp` inside .venv), "
-                "or download the video and use Upload Local Video."
-            )
-        raise RuntimeError(f"{last_err or 'Download failed'}{hint}")
+        combined = " | ".join(errors) if errors else "Download failed"
+        hint = (
+            " — Try updating yt-dlp (`run.bat` updates automatically, or run `.venv\\Scripts\\pip install -U yt-dlp`), "
+            "or download the video and use Upload Local Video."
+        )
+        raise RuntimeError(f"{errors[0] if errors else combined}{hint}")
 
     # Locate downloaded file
     candidates = [p for p in sorted(proj_dir.glob("source.*")) if p.suffix.lower() not in (".part", ".ytdl")]
