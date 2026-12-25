@@ -34,10 +34,11 @@ def render_vertical_clip(clip: ClipSegment, source: SourceMetadata) -> dict:
     ass_path.write_text(ass_content, encoding="utf-8")
     srt_path.write_text(srt_content, encoding="utf-8")
 
-    escaped_ass = _escape_ass_path(ass_path)
+    ass_filename = f"{clip.id}.ass"
     duration = max(1.0, round(clip.end - clip.start, 2))
 
     # Build video filter graph for 1080x1920 vertical output
+    # Using a relative ASS filename with cwd=out_dir avoids Windows drive-letter escaping bugs.
     if clip.layout == "split":
         # Top panel (1080x680): zoomed top-right facecam zone of stream
         # Bottom panel (1080x1240): centered gameplay frame
@@ -47,7 +48,7 @@ def render_vertical_clip(clip: ClipSegment, source: SourceMetadata) -> dict:
             "[game]crop=ih*0.87:ih:(iw-ih*0.87)/2:0,scale=1080:1240:force_original_aspect_ratio=increase,crop=1080:1240[bot];"
             "[top][bot]vstack=inputs=2,"
             f"drawbox=x=0:y=676:w=1080:h=8:color=#0f172a@0.95:t=fill,"
-            f"ass='{escaped_ass}'[vout]"
+            f"ass='{ass_filename}'[vout]"
         )
     elif clip.layout == "blur":
         # Classic viral podcast/stream blur fill: blurred 9:16 backdrop + crisp full-width 16:9 foreground
@@ -55,13 +56,13 @@ def render_vertical_clip(clip: ClipSegment, source: SourceMetadata) -> dict:
             "[0:v]split=2[bg][fg];"
             "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=24:6,eq=brightness=-0.12[bgb];"
             "[fg]scale=1080:-2[fgs];"
-            f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2-90,ass='{escaped_ass}'[vout]"
+            f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2-90,ass='{ass_filename}'[vout]"
         )
     else:
         # Center punch-in 9:16 crop
         vf = (
             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-            f"ass='{escaped_ass}'[vout]"
+            f"ass='{ass_filename}'[vout]"
         )
 
     cmd = [
@@ -111,7 +112,7 @@ def render_vertical_clip(clip: ClipSegment, source: SourceMetadata) -> dict:
         str(mp4_path),
     ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, cwd=str(out_dir), capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg render failed: {res.stderr.strip()[:600]}")
 

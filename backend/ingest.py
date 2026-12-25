@@ -114,11 +114,32 @@ def sanitize_streamer_name(raw: Optional[str], fallback: str = "Featured Streame
     return re.sub(r"\s+", " ", cleaned)[:60]
 
 
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text or "").strip()
+
+
+def _pick_bold_font_arg() -> str:
+    """Return an FFmpeg drawtext fontfile=... arg valid on Linux, macOS, or Windows."""
+    candidates = [
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+        Path("/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+        Path("C:/Windows/Fonts/arialbd.ttf"),
+        Path("C:/Windows/Fonts/segoeuib.ttf"),
+    ]
+    for p in candidates:
+        if p.exists():
+            escaped = p.as_posix().replace(":", "\\:")
+            return f"fontfile='{escaped}':"
+    return ""
+
+
 def generate_demo_stream(project_id: str) -> SourceMetadata:
     """Generate a real 78-second 1280x720 broadcast-style demo video with dynamic audio peaks using FFmpeg."""
     proj_dir = PROJECTS_DIR / project_id
     proj_dir.mkdir(parents=True, exist_ok=True)
     out_path = proj_dir / "source.mp4"
+    font_arg = _pick_bold_font_arg()
 
     # Build a crisp multi-scene 1280x720 stream simulation:
     # - Animated arena gameplay backdrop + stylized corner facecam frame + subtle HUD ticker
@@ -153,32 +174,32 @@ def generate_demo_stream(project_id: str) -> SourceMetadata:
         "drawbox=x=890:y=24:w=364:h=228:color=#f43f5e@0.92:t=4,"
         "drawbox=x=1028:y=68:w=88:h=88:color=#e2e8f0@0.92:t=fill,"
         "drawbox=x=990:y=164:w=164:h=82:color=#f43f5e@0.88:t=fill,"
-        "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"drawtext={font_arg}"
         "text='CAM  NovaPlaysLive':x=910:y=36:fontsize=17:fontcolor=#f8fafc,"
         # Live badge
         "drawbox=x=36:y=28:w=116:h=38:color=#e11d48@0.95:t=fill,"
-        "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"drawtext={font_arg}"
         "text='LIVE':x=66:y=38:fontsize=20:fontcolor=white,"
-        "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"drawtext={font_arg}"
         "text='48.2K VIEWERS':x=170:y=39:fontsize=18:fontcolor=#cbd5e1,"
         # Center HUD gameplay reticle + killfeed bar
         "drawbox=x=610:y=358:w=60:h=4:color=#22d3ee@0.9:t=fill,"
         "drawbox=x=638:y=330:w=4:h=60:color=#22d3ee@0.9:t=fill,"
         "drawbox=x=36:y=626:w=1208:h=58:color=#090d16@0.82:t=fill,"
-        "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"drawtext={font_arg}"
         "text='RANKED FINALS  |  LIVE STREAM VOD  |  %{pts\\:hms}':"
         "x=60:y=644:fontsize=22:fontcolor=#e5e7eb,"
         # Scene peak callouts synchronized with audio peaks
-        "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"drawtext={font_arg}"
         "text='1v3 ENDGAME CLUTCH':x=56:y=118:fontsize=52:fontcolor=#facc15:"
         "borderw=4:bordercolor=black:enable='between(t,4,19)',"
-        "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"drawtext={font_arg}"
         "text='WAIT FOR THAT FAIL':x=56:y=118:fontsize=52:fontcolor=#fb7185:"
         "borderw=4:bordercolor=black:enable='between(t,22,38)',"
-        "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"drawtext={font_arg}"
         "text='SPICY HOT TAKE':x=56:y=118:fontsize=52:fontcolor=#22d3ee:"
         "borderw=4:bordercolor=black:enable='between(t,41,57)',"
-        "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"drawtext={font_arg}"
         "text='CHAT EXPLODED':x=56:y=118:fontsize=52:fontcolor=#4ade80:"
         "borderw=4:bordercolor=black:enable='between(t,60,76)',"
         # Moving action bar along bottom of arena
@@ -247,51 +268,73 @@ def ingest_from_url(
     proj_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(proj_dir / "source.%(ext)s")
 
-    ydl_opts = {
-        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]",
-        "merge_output_format": "mp4",
-        "outtmpl": out_template,
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "max_filesize": 350 * 1024 * 1024,
-        "socket_timeout": 20,
-    }
-    if max_duration_sec > 0:
-        ydl_opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [(0, max_duration_sec)])
-        ydl_opts["force_keyframes_at_cuts"] = True
+    def _attempt_download(extra_opts: dict, fmt: str) -> dict:
+        ydl_opts = {
+            "format": fmt,
+            "merge_output_format": "mp4",
+            "outtmpl": out_template,
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "no_color": True,
+            "retries": 5,
+            "fragment_retries": 5,
+            "concurrent_fragment_downloads": 4,
+            "max_filesize": 350 * 1024 * 1024,
+            "socket_timeout": 25,
+            **extra_opts,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            return ydl.extract_info(url, download=True)
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    # IMPORTANT: Do NOT pass download_ranges to yt-dlp for normal VOD/video links —
+    # it forces FFmpeg to pull signed URLs directly and frequently fails with HTTP 403
+    # (exit code 3436169992) on Windows. Instead download via yt-dlp natively, then trim locally.
+    attempts = [
+        ({}, "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best"),
+        ({"extractor_args": {"youtube": {"player_client": ["android", "web"]}}}, "best[height<=720][ext=mp4]/best[height<=720]/best"),
+        ({"extractor_args": {"youtube": {"player_client": ["ios", "web"]}}}, "best[ext=mp4]/best"),
+    ]
+    info = None
+    last_err = None
+    for extra, fmt in attempts:
+        for old in proj_dir.glob("source.*"):
+            old.unlink(missing_ok=True)
+        try:
+            info = _attempt_download(extra, fmt)
+            break
+        except Exception as exc:
+            last_err = _strip_ansi(str(exc))
+
+    if info is None:
+        hint = ""
+        if last_err and ("403" in last_err or "3436169992" in last_err or "forbidden" in last_err.lower()):
+            hint = (
+                " — The platform blocked direct media fetch (HTTP 403). "
+                "Try updating yt-dlp (`pip install -U yt-dlp` inside .venv), "
+                "or download the video and use Upload Local Video."
+            )
+        raise RuntimeError(f"{last_err or 'Download failed'}{hint}")
 
     # Locate downloaded file
-    candidates = sorted(proj_dir.glob("source.*"))
+    candidates = [p for p in sorted(proj_dir.glob("source.*")) if p.suffix.lower() not in (".part", ".ytdl")]
     if not candidates:
         raise RuntimeError("Failed to locate downloaded media file.")
     downloaded = candidates[0]
     final_path = proj_dir / "source.mp4"
-    if downloaded != final_path:
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(downloaded),
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                str(final_path),
-            ],
-            check=True,
-        )
+
+    # Trim locally with FFmpeg if longer than max_duration_sec, and ensure mp4 H.264/AAC
+    raw_meta = probe_video(downloaded)
+    needs_trim = max_duration_sec > 0 and raw_meta["duration"] > max_duration_sec + 1.0
+    if downloaded != final_path or needs_trim:
+        temp_out = proj_dir / "source_trimmed.mp4"
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(downloaded)]
+        if needs_trim:
+            cmd += ["-t", str(max_duration_sec)]
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(temp_out)]
+        subprocess.run(cmd, check=True)
         downloaded.unlink(missing_ok=True)
+        temp_out.replace(final_path)
 
     meta = probe_video(final_path)
     waveform = extract_waveform(final_path, bins=160)

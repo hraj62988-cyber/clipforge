@@ -435,7 +435,18 @@ def _format_srt_time(seconds: float) -> str:
 
 
 def _map_font_for_ffmpeg(font_family: str) -> str:
-    """Map web preview font to installed Linux fallback while preserving bold weight."""
+    """Map web preview font to installed system bold font on Windows, macOS, or Linux."""
+    import sys
+
+    if sys.platform == "win32":
+        mapping = {
+            "Anton": "Impact",
+            "Bebas Neue": "Impact",
+            "Oswald": "Arial Black",
+            "Montserrat": "Arial Black",
+            "Poppins": "Arial",
+        }
+        return mapping.get(font_family, "Impact")
     mapping = {
         "Anton": "DejaVu Sans",
         "Bebas Neue": "Liberation Sans",
