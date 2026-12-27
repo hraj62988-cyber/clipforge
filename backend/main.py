@@ -11,6 +11,7 @@ import threading
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -106,12 +107,22 @@ def save_settings(payload: SettingsUpdateRequest) -> dict:
     return {"ok": True, "settings": get_runtime_settings()}
 
 
+def _safe_project_id(project_id: str) -> str:
+    cleaned = (project_id or "").strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise HTTPException(status_code=400, detail="Invalid project_id")
+    return cleaned
+
+
 @app.get("/api/projects")
 def list_projects() -> dict:
     items = []
     for p in sorted(PROJECTS_DIR.glob("*/project.json"), key=lambda x: x.stat().st_mtime, reverse=True):
         try:
             st = ProjectState.model_validate_json(p.read_text(encoding="utf-8"))
+            top_virality = max((c.virality_score for c in st.clips), default=0)
+            rendered_count = sum(1 for c in st.clips if c.rendered_url)
+            has_source = (p.parent / st.source.filename).exists()
             items.append(
                 {
                     "project_id": st.source.project_id,
@@ -119,9 +130,14 @@ def list_projects() -> dict:
                     "streamer_name": st.source.streamer_name,
                     "platform": st.source.platform,
                     "source_type": st.source.source_type,
+                    "source_url": st.source.source_url,
                     "duration": st.source.duration,
                     "clip_count": len(st.clips),
+                    "rendered_count": rendered_count,
+                    "top_virality": top_virality,
+                    "has_source": has_source,
                     "created_at": st.source.created_at,
+                    "updated_at": datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat(),
                 }
             )
         except Exception:
@@ -131,7 +147,21 @@ def list_projects() -> dict:
 
 @app.get("/api/projects/{project_id}")
 def get_project(project_id: str) -> ProjectState:
-    return _load_project(project_id)
+    return _load_project(_safe_project_id(project_id))
+
+
+@app.delete("/api/projects/{project_id}")
+def delete_project(project_id: str) -> dict:
+    pid = _safe_project_id(project_id)
+    proj_dir = PROJECTS_DIR / pid
+    exp_dir = EXPORTS_DIR / pid
+    if not proj_dir.exists() and not exp_dir.exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    if proj_dir.exists():
+        shutil.rmtree(proj_dir, ignore_errors=True)
+    if exp_dir.exists():
+        shutil.rmtree(exp_dir, ignore_errors=True)
+    return {"ok": True, "project_id": pid}
 
 
 @app.post("/api/ingest/demo")
@@ -145,7 +175,7 @@ async def ingest_demo() -> ProjectState:
         return _load_project(project_id)
 
     source = generate_demo_stream(project_id)
-    clips = await detect_highlights(source, clip_count=4, layout="split")
+    clips = await detect_highlights(source, clip_count=None, layout="split")
     settings = get_runtime_settings()
     state = ProjectState(source=source, clips=clips, ai_mode=str(settings["ai_provider"]))
     _save_project(state)
@@ -209,7 +239,7 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
             phase="done",
             percent=100.0,
             resolution=f"{source.width}×{source.height}",
-            message=f"Ready! {source.width}×{source.height} clipped into {len(clips)} highlights.",
+            message=f"Ready! {source.width}×{source.height} auto-cut into {len(clips)} viral highlights.",
             project=state.model_dump(),
         )
     except Exception as exc:
@@ -292,7 +322,7 @@ async def ingest_upload(
     file: UploadFile = File(...),
     streamer_name: Optional[str] = Form(default=None),
     title: Optional[str] = Form(default=None),
-    clip_count: int = Form(default=4),
+    clip_count: Optional[int] = Form(default=None),
     layout: LayoutMode = Form(default="split"),
 ) -> ProjectState:
     """Upload a local video file (.mp4/.mkv/.mov/.webm) and detect highlights."""
@@ -315,7 +345,8 @@ async def ingest_upload(
         temp_path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail=f"Failed to process uploaded video: {exc}")
 
-    clips = await detect_highlights(source, clip_count=max(1, min(10, clip_count)), layout=layout)
+    resolved_count = None if clip_count is None else max(1, min(60, clip_count))
+    clips = await detect_highlights(source, clip_count=resolved_count, layout=layout)
     settings = get_runtime_settings()
     state = ProjectState(source=source, clips=clips, ai_mode=str(settings["ai_provider"]))
     _save_project(state)

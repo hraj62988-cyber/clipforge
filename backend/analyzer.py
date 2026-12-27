@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Optional
 import numpy as np
 
 from .captions import CAPTION_PRESETS, build_words_from_transcript
@@ -119,12 +120,12 @@ GENERIC_HIGHLIGHT_SCRIPTS: list[tuple[str, ClipCategory, str]] = [
 
 async def detect_highlights(
     source: SourceMetadata,
-    clip_count: int = 4,
+    clip_count: Optional[int] = None,
     min_clip_sec: int = 14,
     max_clip_sec: int = 38,
     layout: LayoutMode = "split",
 ) -> list[ClipSegment]:
-    """Detect top non-overlapping highlight windows from the source waveform."""
+    """Detect all top non-overlapping highlight windows with viral potential from the source waveform."""
     duration = max(10.0, source.duration)
     wf = np.array(source.waveform if source.waveform else [0.25] * 120, dtype=np.float32)
     n_bins = len(wf)
@@ -136,13 +137,20 @@ async def detect_highlights(
         target_dur = round(duration, 2)
         windows = [(0.0, target_dur, 0.92)]
     else:
-        target_dur = float(min(max_clip_sec, max(min_clip_sec, min(20.0, duration / max(2, clip_count)))))
+        if clip_count is None:
+            target_dur = float(min(max_clip_sec, max(min_clip_sec, 22.0)))
+            if duration < target_dur * 2:
+                target_dur = float(max(min_clip_sec, min(target_dur, duration / 2.0)))
+        else:
+            target_dur = float(min(max_clip_sec, max(min_clip_sec, min(20.0, duration / max(2, clip_count)))))
+
         if source.source_type == "demo" and duration >= 74:
             # Anchor near our real synthesized audio peaks while still computing real scores
             win_len = 16.5
             centers = [11.0, 30.0, 49.0, 67.0]
+            demo_centers = centers if clip_count is None else centers[:clip_count]
             windows = []
-            for c in centers[:clip_count]:
+            for c in demo_centers:
                 s = max(0.0, round(c - win_len * 0.45, 2))
                 e = min(duration, round(s + win_len, 2))
                 i0 = int(s / sec_per_bin)
@@ -151,21 +159,31 @@ async def detect_highlights(
                 windows.append((s, e, score))
         else:
             # General sliding-window peak finder combining mean energy + local spike contrast
-            win_bins = max(4, int(round(target_dur / sec_per_bin)))
+            win_bins = max(1, int(round(target_dur / sec_per_bin)))
             scores = np.zeros(max(1, n_bins - win_bins + 1), dtype=np.float32)
             for i in range(len(scores)):
                 seg = wf[i : i + win_bins]
                 scores[i] = 0.55 * float(np.max(seg)) + 0.35 * float(np.mean(seg)) + 0.10 * float(np.std(seg))
 
-            # Non-maximum suppression
+            # Non-maximum suppression across the entire video
             order = np.argsort(scores)[::-1]
             chosen: list[tuple[int, float]] = []
-            min_gap_bins = max(2, int(win_bins * 0.78))
+            min_gap_bins = max(1, win_bins) if clip_count is None else max(2, int(win_bins * 0.78))
+            peak_score = float(np.max(scores)) if len(scores) else 0.5
+            viral_floor = max(0.32, peak_score * 0.50)
+            min_guaranteed = min(3, max(1, int(duration // max(target_dur, 1.0))))
+            max_auto_clips = 60
+
             for idx in order:
                 if any(abs(int(idx) - c_idx) < min_gap_bins for c_idx, _ in chosen):
                     continue
-                chosen.append((int(idx), float(scores[idx])))
-                if len(chosen) >= clip_count:
+                sc = float(scores[idx])
+                if clip_count is None and len(chosen) >= min_guaranteed and sc < viral_floor:
+                    break
+                chosen.append((int(idx), sc))
+                if clip_count is not None and len(chosen) >= clip_count:
+                    break
+                if clip_count is None and len(chosen) >= max_auto_clips:
                     break
 
             chosen.sort(key=lambda x: x[0])

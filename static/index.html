@@ -36,6 +36,11 @@
       </div>
 
       <div class="topbar-center">
+        <button class="btn btn-primary-subtle" id="btn-open-projects" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          Projects
+          <span class="projects-count-pill" id="projects-count-pill">0</span>
+        </button>
         <button class="btn btn-primary-subtle" id="btn-open-ingest" type="button">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           New Stream / Upload
@@ -54,8 +59,19 @@
 
     <!-- Main 3-Column Studio Workspace -->
     <main class="workspace">
-      <!-- Left Column: Ranked AI Highlight Clips -->
-      <aside class="rail-clips" aria-label="AI detected highlight clips">
+      <!-- Left Column: Saved Projects + Ranked AI Highlight Clips -->
+      <aside class="rail-clips" aria-label="Projects and AI detected highlight clips">
+        <section class="projects-rail-section" aria-label="Saved projects">
+          <div class="projects-rail-header">
+            <div class="row-gap" style="gap:6px;">
+              <h2>Projects</h2>
+              <span class="muted-xs" id="rail-projects-count">0</span>
+            </div>
+            <button class="link-btn" id="btn-manage-projects" type="button">Manage</button>
+          </div>
+          <div class="projects-rail-list" id="projects-rail-list"></div>
+        </section>
+
         <div class="panel-header">
           <div>
             <h1>AI Highlights</h1>
@@ -600,15 +616,9 @@
           </div>
           <p class="muted-xs">Supports Twitch VODs/clips, YouTube streams/videos, and Kick via turbo <code>yt-dlp</code> (auto-uses <code>aria2c</code> 16× if installed). Strictly prefers quality above 720p.</p>
           <input id="ingest-url-input" class="input" type="url" placeholder="https://www.twitch.tv/videos/... or https://www.youtube.com/watch?v=..." />
-          <div class="controls-grid" style="margin-top:8px;">
-            <div>
-              <label for="ingest-streamer-input" class="field-label-sm">Streamer Name (for credit)</label>
-              <input id="ingest-streamer-input" class="input" type="text" placeholder="e.g. KaiCenat / TenZ" />
-            </div>
-            <div>
-              <label for="ingest-clip-count" class="field-label-sm">Highlight Clips</label>
-              <input id="ingest-clip-count" class="input" type="number" min="1" max="10" value="4" />
-            </div>
+          <div style="margin-top:8px;">
+            <label for="ingest-streamer-input" class="field-label-sm">Streamer Name (for credit)</label>
+            <input id="ingest-streamer-input" class="input" type="text" placeholder="e.g. KaiCenat / TenZ" />
           </div>
           <div style="margin-top:8px;">
             <label for="ingest-quality-mode" class="field-label-sm">Video Quality (&gt;720p)</label>
@@ -617,6 +627,7 @@
               <option value="max_hd">Max HD — 1440p / 4K (&gt;720p best available)</option>
             </select>
           </div>
+          <p class="muted-xs" style="margin-top:8px;">Automatically detects and cuts every viral highlight clip for YouTube Shorts &amp; Instagram Reels.</p>
           <button class="btn btn-accent btn-full" id="btn-ingest-url" type="button" style="margin-top:10px;">Fetch &amp; AI Clip Stream</button>
           <div class="ingest-progress hidden" id="ingest-progress">
             <div class="row-between" style="margin-bottom:4px;">
@@ -639,13 +650,30 @@
           <h3>Upload Local Video File</h3>
           <input id="ingest-file-input" class="input" type="file" accept=".mp4,.mov,.mkv,.webm,.avi" />
           <input id="ingest-upload-streamer" class="input" type="text" placeholder="Streamer name for attribution credit" style="margin-top:8px;" />
-          <button class="btn btn-primary-subtle btn-full" id="btn-ingest-upload" type="button" style="margin-top:10px;">Upload &amp; Detect Highlights</button>
+          <button class="btn btn-primary-subtle btn-full" id="btn-ingest-upload" type="button" style="margin-top:10px;">Upload &amp; Auto-Cut Viral Clips</button>
         </div>
 
         <div class="modal-divider">OR</div>
 
         <button class="btn btn-ghost btn-full" id="btn-load-demo" type="button">Load Built-In Demo Stream VOD (Instant)</button>
         <div class="ingest-status hidden" id="ingest-status"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Projects Modal: Saved Projects Across Restarts -->
+  <div class="modal-backdrop hidden" id="modal-projects" role="dialog" aria-modal="true" aria-labelledby="projects-modal-title">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h2 id="projects-modal-title">Saved Projects</h2>
+        <button class="btn-icon" id="close-projects" type="button" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="row-between" style="margin-bottom:12px;">
+          <span class="muted-xs">Your projects stay saved locally across shutdowns and restarts.</span>
+          <button class="btn btn-xs btn-accent" id="btn-projects-new" type="button">+ New Project</button>
+        </div>
+        <div class="projects-modal-list" id="projects-modal-list"></div>
       </div>
     </div>
   </div>

@@ -1,8 +1,11 @@
 (() => {
   "use strict";
 
+  const LAST_PROJECT_KEY = "clipforge_last_project_id";
+
   const state = {
     project: null,
+    projects: [],
     presets: [],
     settings: {},
     activeClipId: null,
@@ -16,6 +19,15 @@
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(text) {
+    return String(text ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
 
   function fmtTime(sec) {
     const s = Math.max(0, Number(sec) || 0);
@@ -78,18 +90,47 @@
   async function init() {
     bindEvents();
     try {
-      const [presetResp, settingsResp] = await Promise.all([
+      const [presetResp, settingsResp, projectsResp] = await Promise.all([
         api("/api/presets"),
         api("/api/settings"),
+        api("/api/projects").catch(() => ({ projects: [] })),
       ]);
       state.presets = presetResp.presets || [];
       state.settings = settingsResp || {};
+      state.projects = projectsResp.projects || [];
       updateSettingsBadges();
       renderPresetGrid();
+      renderProjectsSection();
+      renderProjectsModal();
 
-      // Auto-load demo stream so studio opens alive & ready
-      const proj = await api("/api/ingest/demo", { method: "POST" });
+      // Restore last opened project (or most recent saved project) after shutdown/restart
+      const savedId = localStorage.getItem(LAST_PROJECT_KEY);
+      const validIds = new Set(state.projects.map((p) => p.project_id));
+      let proj = null;
+
+      if (savedId && validIds.has(savedId)) {
+        try {
+          proj = await api(`/api/projects/${encodeURIComponent(savedId)}`);
+        } catch (_) {
+          proj = null;
+        }
+      }
+
+      if (!proj && state.projects.length > 0) {
+        const preferred = state.projects.find((p) => p.source_type !== "demo") || state.projects[0];
+        try {
+          proj = await api(`/api/projects/${encodeURIComponent(preferred.project_id)}`);
+        } catch (_) {
+          proj = null;
+        }
+      }
+
+      if (!proj) {
+        proj = await api("/api/ingest/demo", { method: "POST" });
+      }
+
       loadProject(proj);
+      await refreshProjectsList();
       initScheduleDefaultTime();
       loadSchedule();
       refreshAccountStatuses();
@@ -134,6 +175,9 @@
     state.project = project;
     state.activeClipId = project.clips[0]?.id || null;
     state.selectedClipIds.clear();
+    try {
+      localStorage.setItem(LAST_PROJECT_KEY, project.source.project_id);
+    } catch (_) {}
 
     $("source-title").textContent = project.source.title;
     $("source-sub").textContent = `${project.source.streamer_name} · ${project.source.platform} · ${fmtTime(project.source.duration)} · ${project.source.width}×${project.source.height}`;
@@ -149,8 +193,141 @@
     renderClipsList();
     renderWaveform();
     updateSelectionLabels();
+    renderProjectsSection();
+    renderProjectsModal();
     if (activeClip()) {
       selectClip(activeClip().id, true);
+    }
+  }
+
+  /* ── Saved Projects Section & Modal ───────────────────────── */
+  function fmtDateShort(isoStr) {
+    if (!isoStr) return "";
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  async function refreshProjectsList() {
+    try {
+      const resp = await api("/api/projects");
+      state.projects = resp.projects || [];
+      renderProjectsSection();
+      renderProjectsModal();
+    } catch (_) {}
+  }
+
+  function renderProjectsSection() {
+    const count = state.projects.length;
+    const pill = $("projects-count-pill");
+    if (pill) pill.textContent = String(count);
+    const railCount = $("rail-projects-count");
+    if (railCount) railCount.textContent = String(count);
+
+    const wrap = $("projects-rail-list");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    if (!count) {
+      wrap.innerHTML = `<div class="muted-xs" style="padding:4px 2px;">No saved projects yet.</div>`;
+      return;
+    }
+
+    const activeId = state.project?.source?.project_id;
+    state.projects.forEach((p) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `proj-rail-item ${p.project_id === activeId ? "active" : ""}`;
+      btn.title = `${p.title} (${p.streamer_name})`;
+      btn.innerHTML = `
+        <div class="proj-rail-title">${escapeHtml(p.title)}</div>
+        <div class="proj-rail-meta">
+          <span>${escapeHtml(p.platform)} · ${p.clip_count} clips</span>
+          <span>${fmtDateShort(p.updated_at || p.created_at)}</span>
+        </div>
+      `;
+      btn.addEventListener("click", () => {
+        if (p.project_id !== activeId) {
+          openProjectById(p.project_id);
+        }
+      });
+      wrap.appendChild(btn);
+    });
+  }
+
+  function renderProjectsModal() {
+    const wrap = $("projects-modal-list");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+
+    if (!state.projects.length) {
+      wrap.innerHTML = `<div class="muted-sm">No saved projects yet. Click <strong>+ New Project</strong> to clip a stream or upload a video.</div>`;
+      return;
+    }
+
+    const activeId = state.project?.source?.project_id;
+    state.projects.forEach((p) => {
+      const isActive = p.project_id === activeId;
+      const card = document.createElement("div");
+      card.className = `proj-modal-card ${isActive ? "active" : ""}`;
+      const dateStr = p.updated_at || p.created_at ? new Date(p.updated_at || p.created_at).toLocaleString() : "";
+      const renderedLabel = p.rendered_count ? ` · ${p.rendered_count} rendered` : "";
+      card.innerHTML = `
+        <div class="proj-modal-info">
+          <div class="proj-modal-title-row">
+            <span class="proj-modal-title">${escapeHtml(p.title)}</span>
+            ${isActive ? `<span class="status-badge">Active</span>` : ""}
+          </div>
+          <div class="proj-modal-sub">
+            ${escapeHtml(p.streamer_name)} · ${escapeHtml(p.platform)} · ${fmtTime(p.duration)} · ${p.clip_count} clips${renderedLabel}${dateStr ? ` · ${escapeHtml(dateStr)}` : ""}
+          </div>
+        </div>
+        <div class="proj-modal-actions">
+          ${isActive ? "" : `<button class="btn btn-xs btn-primary-subtle" data-open-proj="${escapeHtml(p.project_id)}" type="button">Open</button>`}
+          <button class="btn btn-xs btn-danger-ghost" data-del-proj="${escapeHtml(p.project_id)}" type="button">Delete</button>
+        </div>
+      `;
+      card.querySelector("[data-open-proj]")?.addEventListener("click", () => {
+        openProjectById(p.project_id, true);
+      });
+      card.querySelector("[data-del-proj]")?.addEventListener("click", () => {
+        deleteProjectById(p.project_id, p.title);
+      });
+      wrap.appendChild(card);
+    });
+  }
+
+  async function openProjectById(projectId, closeModal = false) {
+    try {
+      const proj = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+      loadProject(proj);
+      if (closeModal) $("modal-projects")?.classList.add("hidden");
+      toast(`Opened "${proj.source.title}"`, "ok");
+    } catch (err) {
+      toast(`Could not open project: ${err.message}`);
+    }
+  }
+
+  async function deleteProjectById(projectId, title) {
+    if (!window.confirm(`Delete saved project "${title}" and its exported clips?`)) return;
+    const wasActive = state.project?.source?.project_id === projectId;
+    try {
+      await api(`/api/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+      if (localStorage.getItem(LAST_PROJECT_KEY) === projectId) {
+        localStorage.removeItem(LAST_PROJECT_KEY);
+      }
+      await refreshProjectsList();
+      if (wasActive) {
+        if (state.projects.length > 0) {
+          await openProjectById(state.projects[0].project_id);
+        } else {
+          const demo = await api("/api/ingest/demo", { method: "POST" });
+          loadProject(demo);
+          await refreshProjectsList();
+        }
+      }
+      toast(`Deleted "${title}"`, "ok");
+    } catch (err) {
+      toast(`Delete failed: ${err.message}`);
     }
   }
 
@@ -762,6 +939,7 @@
         { method: "POST" }
       );
       replaceClipInState(resp.clip);
+      refreshProjectsList();
       box.textContent = `Ready! 1080×1920 MP4 rendered (${resp.render.rendered_size_mb} MB). Download below.`;
       toast("Vertical 9:16 MP4 rendered!", "ok");
     } catch (err) {
@@ -1010,6 +1188,17 @@
     $("close-ingest").addEventListener("click", () => $("modal-ingest").classList.add("hidden"));
     $("btn-open-settings").addEventListener("click", () => $("modal-settings").classList.remove("hidden"));
     $("close-settings").addEventListener("click", () => $("modal-settings").classList.add("hidden"));
+    const openProjectsModal = () => {
+      refreshProjectsList();
+      $("modal-projects")?.classList.remove("hidden");
+    };
+    $("btn-open-projects")?.addEventListener("click", openProjectsModal);
+    $("btn-manage-projects")?.addEventListener("click", openProjectsModal);
+    $("close-projects")?.addEventListener("click", () => $("modal-projects")?.classList.add("hidden"));
+    $("btn-projects-new")?.addEventListener("click", () => {
+      $("modal-projects")?.classList.add("hidden");
+      $("modal-ingest")?.classList.remove("hidden");
+    });
 
     // Ingest URL (turbo background job with live speed & progress)
     $("btn-ingest-url").addEventListener("click", async () => {
@@ -1045,7 +1234,6 @@
           body: JSON.stringify({
             url,
             streamer_name: $("ingest-streamer-input").value.trim() || null,
-            clip_count: Number($("ingest-clip-count").value) || 4,
             quality_mode: $("ingest-quality-mode")?.value || "1080p",
           }),
         });
@@ -1081,11 +1269,12 @@
 
           if (job.status === "done" && job.project) {
             loadProject(job.project);
+            await refreshProjectsList();
             $("modal-ingest").classList.add("hidden");
             progressBox.classList.add("hidden");
             status.classList.add("hidden");
             const resLabel = job.resolution ? ` (${job.resolution})` : "";
-            toast(`Stream clipped into ranked highlights${resLabel}!`, "ok");
+            toast(`Auto-cut ${job.project.clips?.length || 0} viral highlights${resLabel}!`, "ok");
             break;
           }
           if (job.status === "error") {
@@ -1111,17 +1300,17 @@
         return;
       }
       status.className = "ingest-status";
-      status.textContent = "Uploading video & running highlight detection...";
+      status.textContent = "Uploading video & auto-detecting all viral clips...";
       const fd = new FormData();
       fd.append("file", file);
       fd.append("streamer_name", $("ingest-upload-streamer").value.trim() || "Featured Streamer");
-      fd.append("clip_count", "4");
       try {
         const proj = await api("/api/ingest/upload", { method: "POST", body: fd });
         loadProject(proj);
+        await refreshProjectsList();
         $("modal-ingest").classList.add("hidden");
         status.classList.add("hidden");
-        toast("Uploaded video clipped successfully!", "ok");
+        toast(`Auto-cut ${proj.clips?.length || 0} viral clips!`, "ok");
       } catch (err) {
         status.className = "ingest-status error";
         status.textContent = err.message;
@@ -1133,6 +1322,7 @@
       try {
         const proj = await api("/api/ingest/demo", { method: "POST" });
         loadProject(proj);
+        await refreshProjectsList();
         $("modal-ingest").classList.add("hidden");
         toast("Loaded built-in demo stream VOD", "ok");
       } catch (err) {

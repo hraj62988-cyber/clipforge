@@ -144,7 +144,7 @@ class IngestUrlRequest(BaseModel):
     url: str
     streamer_name: Optional[str] = None
     max_duration_sec: int = Field(default=600, ge=30, le=3600)
-    clip_count: int = Field(default=5, ge=1, le=12)
+    clip_count: Optional[int] = Field(default=None, ge=1, le=60)
     min_clip_sec: int = Field(default=15, ge=5, le=55)
     max_clip_sec: int = Field(default=42, ge=10, le=90)
     layout: LayoutMode = "split"
