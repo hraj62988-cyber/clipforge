@@ -39,6 +39,12 @@ from .models import (
     StylePromptRequest,
     WatermarkConfig,
 )
+from .browser_connector import (
+    disconnect_browser_session,
+    get_browser_connector_status,
+    install_playwright_runtime,
+    start_browser_connect,
+)
 from .publisher import (
     build_youtube_oauth_url,
     exchange_youtube_oauth_code,
@@ -643,6 +649,30 @@ async def publish_clip(project_id: str, clip_id: str, payload: PublishRequest) -
 @app.get("/api/accounts/status")
 async def accounts_status() -> dict:
     return await fetch_connected_accounts()
+
+
+@app.get("/api/accounts/browser/status")
+def browser_accounts_status() -> dict:
+    return get_browser_connector_status()
+
+
+@app.post("/api/accounts/browser/install")
+async def browser_plugin_install() -> dict:
+    return await asyncio.to_thread(install_playwright_runtime)
+
+
+@app.post("/api/accounts/browser/{platform}/connect")
+def browser_account_connect(platform: str) -> dict:
+    if platform not in ("youtube", "instagram"):
+        raise HTTPException(status_code=400, detail="Unsupported platform. Use youtube or instagram.")
+    return start_browser_connect(platform)  # type: ignore[arg-type]
+
+
+@app.post("/api/accounts/browser/{platform}/disconnect")
+def browser_account_disconnect(platform: str) -> dict:
+    if platform not in ("youtube", "instagram"):
+        raise HTTPException(status_code=400, detail="Unsupported platform. Use youtube or instagram.")
+    return disconnect_browser_session(platform)  # type: ignore[arg-type]
 
 
 @app.get("/api/oauth/youtube/start")

@@ -1387,6 +1387,87 @@
       toast("Complete Google sign-in in the new tab to link YouTube.");
     });
 
+    // Scheduler shortcut to open Connect Accounts modal
+    $("btn-sched-open-connect")?.addEventListener("click", () => {
+      $("modal-settings")?.classList.remove("hidden");
+      refreshAccountStatuses();
+    });
+
+    // One-time browser plugin install button
+    $("btn-install-browser-plugin")?.addEventListener("click", async () => {
+      const btn = $("btn-install-browser-plugin");
+      if (!btn) return;
+      btn.disabled = true;
+      btn.textContent = "Installing browser plugin (1–2 min)...";
+      try {
+        const res = await api("/api/accounts/browser/install", { method: "POST" });
+        if (res.ok) {
+          toast("Browser plugin installed! Click Connect YouTube or Instagram.", "ok");
+        } else {
+          toast(res.message || "Plugin install failed.");
+        }
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Install Browser Plugin (1-time setup)";
+        refreshAccountStatuses();
+      }
+    });
+
+    // Quick Connect & Disconnect handlers (no Client ID / Secret needed)
+    let _qcPollTimer = null;
+    const startBrowserConnect = async (platform) => {
+      const label = platform === "youtube" ? "YouTube" : "Instagram";
+      try {
+        const res = await api(`/api/accounts/browser/${platform}/connect`, { method: "POST" });
+        if (!res.started) {
+          toast(res.error || `Could not start ${label} login.`);
+          refreshAccountStatuses();
+          return;
+        }
+        toast(`Browser window opened — sign in to ${label} once to connect!`, "ok");
+        refreshAccountStatuses();
+        if (_qcPollTimer) clearInterval(_qcPollTimer);
+        let polls = 0;
+        _qcPollTimer = setInterval(async () => {
+          polls += 1;
+          await refreshAccountStatuses();
+          try {
+            const st = await api("/api/accounts/browser/status");
+            const plat = st[platform] || {};
+            if (plat.connected) {
+              clearInterval(_qcPollTimer);
+              _qcPollTimer = null;
+              toast(`${label} connected (${plat.name || "Ready"})!`, "ok");
+            } else if (!plat.connecting || polls > 120) {
+              clearInterval(_qcPollTimer);
+              _qcPollTimer = null;
+              if (plat.error) toast(plat.error);
+            }
+          } catch (_) {}
+        }, 2500);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+
+    const disconnectBrowser = async (platform) => {
+      const label = platform === "youtube" ? "YouTube" : "Instagram";
+      try {
+        await api(`/api/accounts/browser/${platform}/disconnect`, { method: "POST" });
+        toast(`${label} disconnected.`, "ok");
+        refreshAccountStatuses();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+
+    $("btn-qc-yt-connect")?.addEventListener("click", () => startBrowserConnect("youtube"));
+    $("btn-qc-ig-connect")?.addEventListener("click", () => startBrowserConnect("instagram"));
+    $("btn-qc-yt-disconnect")?.addEventListener("click", () => disconnectBrowser("youtube"));
+    $("btn-qc-ig-disconnect")?.addEventListener("click", () => disconnectBrowser("instagram"));
+
     // Batch clip selection bar
     $("chk-select-all-clips")?.addEventListener("change", (ev) => {
       state.selectedClipIds.clear();
@@ -1568,6 +1649,61 @@
         igEl.textContent = data.instagram?.connected ? `✓ ${data.instagram.name}` : "";
         igEl.style.color = data.instagram?.connected ? "var(--green)" : "var(--text-muted)";
       }
+
+      const pwInstalled = Boolean(data.playwright_installed);
+      const installRow = $("browser-install-row");
+      if (installRow) installRow.classList.toggle("hidden", pwInstalled);
+      const badge = $("browser-plugin-badge");
+      if (badge) {
+        badge.textContent = pwInstalled ? "Plugin ready" : "Plugin not installed";
+        badge.style.color = pwInstalled ? "var(--green)" : "var(--text-muted)";
+      }
+
+      const br = data.browser || {};
+      const applyQC = (plat, prefix, label) => {
+        const info = data[plat] || {};
+        const brInfo = br[plat] || {};
+        const statusEl = $(`qc-${prefix}-status`);
+        const connBtn = $(`btn-qc-${prefix}-connect`);
+        const discBtn = $(`btn-qc-${prefix}-disconnect`);
+        const schedEl = $(`sched-conn-${prefix}`);
+        const viaTag = info.via === "api" ? " (API)" : "";
+
+        if (statusEl) {
+          if (brInfo.connecting) {
+            statusEl.textContent = "Waiting for sign-in in browser window...";
+            statusEl.style.color = "var(--accent, #fb7185)";
+          } else if (info.connected) {
+            statusEl.textContent = `✓ Connected: ${info.name || label}${viaTag}`;
+            statusEl.style.color = "var(--green)";
+          } else if (brInfo.error) {
+            statusEl.textContent = brInfo.error;
+            statusEl.style.color = "#f87171";
+          } else {
+            statusEl.textContent = "Not connected";
+            statusEl.style.color = "var(--text-muted)";
+          }
+        }
+        if (connBtn) {
+          connBtn.disabled = Boolean(brInfo.connecting);
+          connBtn.textContent = brInfo.connecting
+            ? "Connecting..."
+            : info.connected
+            ? `Reconnect ${label}`
+            : `Connect ${label}`;
+        }
+        if (discBtn) {
+          discBtn.classList.toggle("hidden", !brInfo.connected);
+        }
+        if (schedEl) {
+          const shortLbl = prefix.toUpperCase();
+          schedEl.textContent = info.connected ? `✓ ${shortLbl}: ${info.name || "Ready"}` : `${shortLbl}: Not connected`;
+          schedEl.style.color = info.connected ? "var(--green)" : "var(--text-muted)";
+        }
+      };
+
+      applyQC("youtube", "yt", "YouTube");
+      applyQC("instagram", "ig", "Instagram");
     } catch (_) {}
   }
 
