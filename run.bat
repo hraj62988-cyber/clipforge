@@ -8,6 +8,11 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+where aria2c >nul 2>nul
+if errorlevel 1 (
+  echo [TIP] Optional: install aria2 for 16x multi-connection download speed:
+  echo       winget install aria2.aria2
+)
 if not exist ".venv" (
   echo Creating Python virtual environment...
   python -m venv .venv

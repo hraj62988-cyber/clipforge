@@ -74,6 +74,23 @@ class ComplianceReport(BaseModel):
     checks: list[ComplianceCheckItem] = Field(default_factory=list)
 
 
+class HookConfig(BaseModel):
+    enabled: bool = True
+    start_offset: float = 0.0  # seconds relative to clip start
+    duration: float = Field(default=3.0, ge=1.0, le=8.0)
+    label: str = ""  # optional hook text banner shown during teaser (empty = copy_pack.hook_text)
+    flash_transition: bool = True
+
+
+class WatermarkConfig(BaseModel):
+    enabled: bool = True
+    text: str = ""  # empty = use global WATERMARK_CHANNEL_NAME from settings
+    opacity: float = Field(default=0.65, ge=0.1, le=1.0)
+    font_size: int = Field(default=36, ge=18, le=84)
+    speed: float = Field(default=1.0, ge=0.2, le=4.0)
+    color: str = "#FFFFFF"
+
+
 class ClipSegment(BaseModel):
     id: str
     title: str
@@ -90,6 +107,8 @@ class ClipSegment(BaseModel):
     words: list[WordToken] = Field(default_factory=list)
     style: SubtitleStyle = Field(default_factory=SubtitleStyle)
     copy_pack: ViralCopy = Field(default_factory=ViralCopy)
+    hook: HookConfig = Field(default_factory=HookConfig)
+    watermark: WatermarkConfig = Field(default_factory=WatermarkConfig)
     compliance: Optional[ComplianceReport] = None
     rendered_url: Optional[str] = None
     rendered_size_mb: Optional[float] = None
@@ -110,6 +129,7 @@ class SourceMetadata(BaseModel):
     height: int
     fps: float
     has_audio: bool
+    detected_language: str = "en"
     waveform: list[float] = Field(default_factory=list)
     created_at: str
 
@@ -128,6 +148,7 @@ class IngestUrlRequest(BaseModel):
     min_clip_sec: int = Field(default=15, ge=5, le=55)
     max_clip_sec: int = Field(default=42, ge=10, le=90)
     layout: LayoutMode = "split"
+    quality_mode: Literal["1080p", "max_hd"] = "1080p"
 
 
 class StylePromptRequest(BaseModel):
@@ -139,6 +160,7 @@ class CopyRegenerateRequest(BaseModel):
     tone: CopyTone = "hype"
     streamer_name: Optional[str] = None
     custom_angle: Optional[str] = None
+    language: Optional[str] = None  # "auto" or ISO/name like "en", "hi", "hinglish", "es"
 
 
 class ClipUpdateRequest(BaseModel):
@@ -149,6 +171,8 @@ class ClipUpdateRequest(BaseModel):
     words: Optional[list[WordToken]] = None
     style: Optional[SubtitleStyle] = None
     copy_pack: Optional[ViralCopy] = None
+    hook: Optional[HookConfig] = None
+    watermark: Optional[WatermarkConfig] = None
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -159,9 +183,44 @@ class SettingsUpdateRequest(BaseModel):
     YOUTUBE_REFRESH_TOKEN: str = "__KEEP__"
     INSTAGRAM_ACCESS_TOKEN: str = "__KEEP__"
     INSTAGRAM_USER_ID: str = "__KEEP__"
+    WATERMARK_CHANNEL_NAME: str = "__KEEP__"
 
 
 class PublishRequest(BaseModel):
     platform: Literal["youtube", "instagram"]
-    privacy: Literal["private", "unlisted", "public"] = "private"
+    privacy: Literal["private", "unlisted", "public"] = "public"
     public_video_url: Optional[str] = None
+    publish_at: Optional[str] = None  # optional ISO-8601 UTC timestamp for YT native schedule
+
+
+class ScheduledPost(BaseModel):
+    id: str
+    project_id: str
+    clip_id: str
+    clip_title: str = ""
+    platform: Literal["youtube", "instagram"]
+    scheduled_at: str  # ISO-8601 UTC timestamp
+    privacy: Literal["private", "unlisted", "public"] = "public"
+    use_native_yt_schedule: bool = True
+    public_video_url: Optional[str] = None
+    status: Literal["scheduled", "uploading", "published", "cancelled", "failed"] = "scheduled"
+    remote_id: Optional[str] = None
+    result_url: Optional[str] = None
+    error: Optional[str] = None
+    attempts: int = 0
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class ScheduleCreateRequest(BaseModel):
+    project_id: str
+    clip_ids: list[str]
+    platforms: list[Literal["youtube", "instagram"]] = Field(default_factory=lambda: ["youtube", "instagram"])
+    mode: Literal["exact", "interval"] = "interval"
+    start_at: Optional[str] = None  # ISO-8601 timestamp (UTC or offset-aware)
+    interval_hours: float = Field(default=4.0, ge=0.05, le=168.0)
+    exact_times: dict[str, str] = Field(default_factory=dict)  # clip_id -> ISO timestamp
+    privacy: Literal["private", "unlisted", "public"] = "public"
+    use_native_yt_schedule: bool = True
+    public_video_url: Optional[str] = None
+    auto_generate_copy: bool = False

@@ -63,6 +63,13 @@
           </div>
           <button class="btn btn-xs btn-ghost" id="btn-export-all" type="button" title="Download all clips as ZIP">ZIP All</button>
         </div>
+        <div class="clips-bulk-bar">
+          <label class="checkbox-label" style="font-size:11px;">
+            <input type="checkbox" id="chk-select-all-clips" />
+            <span id="selected-clips-label">0 selected</span>
+          </label>
+          <button class="btn btn-xs btn-primary-subtle" id="btn-jump-schedule" type="button">Schedule</button>
+        </div>
         <div class="clips-list" id="clips-list"></div>
       </aside>
 
@@ -178,12 +185,13 @@
       <aside class="inspector" aria-label="Clip editor inspector">
         <nav class="inspector-tabs" role="tablist">
           <button type="button" role="tab" class="tab-btn active" data-tab="captions" id="tab-btn-captions">Captions</button>
-          <button type="button" role="tab" class="tab-btn" data-tab="copy" id="tab-btn-copy">Viral Copy</button>
+          <button type="button" role="tab" class="tab-btn" data-tab="hookwm" id="tab-btn-hookwm">Hook/WM</button>
+          <button type="button" role="tab" class="tab-btn" data-tab="copy" id="tab-btn-copy">Copy</button>
           <button type="button" role="tab" class="tab-btn" data-tab="compliance" id="tab-btn-compliance">
-            Compliance
+            Checks
             <span class="tab-score" id="tab-compliance-dot">—</span>
           </button>
-          <button type="button" role="tab" class="tab-btn" data-tab="export" id="tab-btn-export">Export</button>
+          <button type="button" role="tab" class="tab-btn" data-tab="export" id="tab-btn-export">Upload</button>
         </nav>
 
         <div class="inspector-body">
@@ -279,8 +287,124 @@
             </div>
           </div>
 
-          <!-- TAB 2: Viral Title, Hook & Description -->
+          <!-- TAB 2: 3s Engaging Front Hook & Bouncing Channel Watermark -->
+          <div class="tab-pane" id="pane-hookwm">
+            <div class="export-card">
+              <div class="row-between" style="margin-bottom:6px;">
+                <h3>3s Front Hook Teaser</h3>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="hook-enabled" checked />
+                  <span>ON</span>
+                </label>
+              </div>
+              <p class="muted-xs" style="margin-bottom:8px;">Copies the clip's most engaging 3 seconds and pastes it at the very front with a flash cut + hook banner, then plays the full clip.</p>
+
+              <div class="field-group">
+                <label for="hook-offset" class="field-label-sm">
+                  <span>Hook Start (offset inside clip)</span>
+                  <span class="mono-sm" id="hook-offset-val">0.0s</span>
+                </label>
+                <input id="hook-offset" class="range" type="range" min="0" max="15" step="0.5" value="0" />
+              </div>
+
+              <div class="controls-grid" style="margin-bottom:8px;">
+                <div>
+                  <label for="hook-duration" class="field-label-sm">Teaser Length (s)</label>
+                  <input id="hook-duration" class="input" type="number" min="1" max="6" step="0.5" value="3.0" />
+                </div>
+                <div style="display:flex;align-items:flex-end;">
+                  <button class="btn btn-primary-subtle btn-full" id="btn-auto-hook" type="button">Auto-Pick Peak 3s</button>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="hook-label" class="field-label-sm">Hook Banner Text (optional)</label>
+                <input id="hook-label" class="input" type="text" maxlength="64" placeholder="Auto-uses viral hook line..." />
+              </div>
+
+              <div class="row-between" style="margin-bottom:10px;">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="hook-flash" checked />
+                  <span>White flash transition cut</span>
+                </label>
+              </div>
+
+              <div class="row-gap">
+                <button class="btn btn-accent flex-1" id="btn-save-hook" type="button">Save Hook</button>
+                <button class="btn btn-ghost flex-1" id="btn-hook-all" type="button">Apply to All Clips</button>
+              </div>
+            </div>
+
+            <div class="export-card">
+              <div class="row-between" style="margin-bottom:6px;">
+                <h3>Bouncing Channel Watermark</h3>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="wm-enabled" checked />
+                  <span>ON</span>
+                </label>
+              </div>
+              <p class="muted-xs" style="margin-bottom:8px;">Smooth bouncing channel name watermark rendered across the entire video (teaser + main clip). Previewed live on stage.</p>
+
+              <div class="field-group">
+                <label for="wm-text" class="field-label-sm">Channel Name</label>
+                <input id="wm-text" class="input" type="text" maxlength="48" placeholder="@YourChannelName (uses Settings default if blank)" />
+              </div>
+
+              <div class="controls-grid" style="margin-bottom:8px;">
+                <div>
+                  <label for="wm-color" class="field-label-sm">Text Color</label>
+                  <input id="wm-color" class="color-input" type="color" value="#FFFFFF" />
+                </div>
+                <div>
+                  <label for="wm-font-size" class="field-label-sm">
+                    <span>Size</span>
+                    <span class="mono-sm" id="wm-size-val">36px</span>
+                  </label>
+                  <input id="wm-font-size" class="range" type="range" min="18" max="72" value="36" />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="wm-opacity" class="field-label-sm">
+                  <span>Opacity</span>
+                  <span class="mono-sm" id="wm-opacity-val">65%</span>
+                </label>
+                <input id="wm-opacity" class="range" type="range" min="0.15" max="1" step="0.05" value="0.65" />
+              </div>
+
+              <div class="field-group">
+                <label for="wm-speed" class="field-label-sm">
+                  <span>Bounce Speed</span>
+                  <span class="mono-sm" id="wm-speed-val">1.0×</span>
+                </label>
+                <input id="wm-speed" class="range" type="range" min="0.3" max="3.0" step="0.1" value="1.0" />
+              </div>
+
+              <div class="row-gap">
+                <button class="btn btn-accent flex-1" id="btn-save-wm" type="button">Save Watermark</button>
+                <button class="btn btn-ghost flex-1" id="btn-wm-all" type="button">Apply to All Clips</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 3: Viral Title, Hook & Description -->
           <div class="tab-pane" id="pane-copy">
+            <div class="field-group">
+              <div class="row-between" style="margin-bottom:5px;">
+                <span class="field-label" style="margin:0;">Video Language</span>
+                <span class="status-badge" id="detected-lang-badge">Auto: en</span>
+              </div>
+              <select id="copy-language-select" class="select">
+                <option value="auto" selected>Auto-match video language</option>
+                <option value="en">English</option>
+                <option value="hinglish">Hinglish (Hindi + English)</option>
+                <option value="hi">Hindi (हिन्दी)</option>
+                <option value="es">Spanish</option>
+                <option value="pt">Portuguese</option>
+                <option value="fr">French</option>
+              </select>
+            </div>
+
             <div class="field-group">
               <span class="field-label">Viral Copy Tone</span>
               <div class="tone-chips" id="tone-chips">
@@ -337,7 +461,7 @@
             </div>
           </div>
 
-          <!-- TAB 3: YouTube & Instagram Compliance Audit -->
+          <!-- TAB 4: YouTube & Instagram Compliance Audit -->
           <div class="tab-pane" id="pane-compliance">
             <div class="compliance-scores">
               <div class="score-card">
@@ -369,11 +493,11 @@
             <div class="compliance-list" id="compliance-list"></div>
           </div>
 
-          <!-- TAB 4: Render, Download & Publish -->
+          <!-- TAB 5: Render, Direct Upload & Auto-Schedule Queue -->
           <div class="tab-pane" id="pane-export">
             <div class="export-card">
               <h3>Vertical 9:16 Render</h3>
-              <p class="muted-sm">FFmpeg cuts this highlight, applies <strong id="export-layout-label">split</strong> framing, normalizes audio to <code>-14 LUFS</code>, and burns styled ASS subtitles into a <code>1080×1920</code> H.264 MP4.</p>
+              <p class="muted-sm">FFmpeg cuts the clip, prepends the <strong>3s hook teaser</strong>, overlays your <strong>bouncing watermark</strong>, applies <strong id="export-layout-label">split</strong> framing, normalizes audio to <code>-14 LUFS</code>, and burns ASS captions (<code>1080×1920</code>).</p>
               <button class="btn btn-accent btn-full" id="btn-render-clip" type="button">Render 1080×1920 MP4</button>
               <div class="render-status hidden" id="render-status"></div>
             </div>
@@ -393,14 +517,14 @@
                 <h3>YouTube Shorts Publish</h3>
                 <span class="status-badge warn" id="yt-api-badge">Manual Ready</span>
               </div>
-              <p class="muted-xs">Upload via YouTube Data API v3 once OAuth credentials are added in API Settings.</p>
+              <p class="muted-xs">Direct upload via YouTube Data API v3 (auto-renders if needed).</p>
               <div class="row-gap" style="margin-top:8px;">
-                <select id="yt-privacy" class="select" style="width:120px;">
-                  <option value="private">Private</option>
+                <select id="yt-privacy" class="select" style="width:110px;">
+                  <option value="public" selected>Public</option>
                   <option value="unlisted">Unlisted</option>
-                  <option value="public">Public</option>
+                  <option value="private">Private</option>
                 </select>
-                <button class="btn btn-primary-subtle flex-1" id="btn-pub-yt" type="button">Publish Short</button>
+                <button class="btn btn-primary-subtle flex-1" id="btn-pub-yt" type="button">Publish Now</button>
               </div>
             </div>
 
@@ -409,12 +533,52 @@
                 <h3>Instagram Reels Publish</h3>
                 <span class="status-badge warn" id="ig-api-badge">Manual Ready</span>
               </div>
-              <p class="muted-xs">Meta Graph API requires a public HTTPS URL for the rendered MP4.</p>
-              <input id="ig-public-url" class="input" type="url" placeholder="https://your-bucket.com/clip.mp4" style="margin-top:8px;" />
-              <button class="btn btn-primary-subtle btn-full" id="btn-pub-ig" type="button" style="margin-top:8px;">Publish Reel</button>
+              <p class="muted-xs">Direct resumable upload to Meta Graph API (no bucket needed). Optional HTTPS URL fallback below.</p>
+              <input id="ig-public-url" class="input" type="url" placeholder="Optional fallback: https://your-bucket.com/clip.mp4" style="margin-top:8px;" />
+              <button class="btn btn-primary-subtle btn-full" id="btn-pub-ig" type="button" style="margin-top:8px;">Publish Reel Now</button>
             </div>
 
             <div class="publish-feedback hidden" id="publish-feedback"></div>
+
+            <!-- Scheduled Auto-Upload Queue -->
+            <div class="export-card" id="scheduler-card">
+              <div class="row-between" style="margin-bottom:6px;">
+                <h3>Auto-Upload Scheduler</h3>
+                <button class="link-btn" id="btn-refresh-schedule" type="button">Refresh</button>
+              </div>
+              <p class="muted-xs" style="margin-bottom:8px;" id="sched-target-label">Check clips in the left list (or schedules active clip).</p>
+
+              <div class="row-gap" style="margin-bottom:8px;">
+                <label class="checkbox-label"><input type="checkbox" id="sched-plat-yt" checked /> <span>YouTube</span></label>
+                <label class="checkbox-label"><input type="checkbox" id="sched-plat-ig" checked /> <span>Instagram</span></label>
+              </div>
+
+              <div class="controls-grid" style="margin-bottom:8px;">
+                <div>
+                  <label for="sched-start" class="field-label-sm">First Upload Time</label>
+                  <input id="sched-start" class="input" type="datetime-local" />
+                </div>
+                <div>
+                  <label for="sched-interval" class="field-label-sm">Gap Between Clips (hrs)</label>
+                  <input id="sched-interval" class="input" type="number" min="0.1" max="168" step="0.5" value="4" />
+                </div>
+              </div>
+
+              <div class="field-group" style="margin-bottom:8px;">
+                <label class="checkbox-label" style="margin-bottom:4px;">
+                  <input type="checkbox" id="sched-yt-native" checked />
+                  <span>Use YouTube native schedule (works offline)</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="sched-auto-copy" checked />
+                  <span>Auto-optimize viral title &amp; desc in video language</span>
+                </label>
+              </div>
+
+              <button class="btn btn-accent btn-full" id="btn-create-schedule" type="button">Schedule Selected Clips</button>
+
+              <div class="schedule-list" id="schedule-list"></div>
+            </div>
           </div>
         </div>
       </aside>
@@ -430,8 +594,11 @@
       </div>
       <div class="modal-body">
         <div class="ingest-section">
-          <h3>From Live Stream / VOD URL</h3>
-          <p class="muted-xs">Supports Twitch VODs/clips, YouTube streams/videos, and Kick via <code>yt-dlp</code>.</p>
+          <div class="row-between" style="margin-bottom:4px;">
+            <h3>From Live Stream / VOD URL</h3>
+            <span class="status-badge" id="ingest-engine-badge">Turbo 16×</span>
+          </div>
+          <p class="muted-xs">Supports Twitch VODs/clips, YouTube streams/videos, and Kick via turbo <code>yt-dlp</code> (auto-uses <code>aria2c</code> 16× if installed). Strictly prefers quality above 720p.</p>
           <input id="ingest-url-input" class="input" type="url" placeholder="https://www.twitch.tv/videos/... or https://www.youtube.com/watch?v=..." />
           <div class="controls-grid" style="margin-top:8px;">
             <div>
@@ -443,7 +610,27 @@
               <input id="ingest-clip-count" class="input" type="number" min="1" max="10" value="4" />
             </div>
           </div>
+          <div style="margin-top:8px;">
+            <label for="ingest-quality-mode" class="field-label-sm">Video Quality (&gt;720p)</label>
+            <select id="ingest-quality-mode" class="select">
+              <option value="1080p" selected>1080p Full HD (&gt;720p, fastest H.264 remux)</option>
+              <option value="max_hd">Max HD — 1440p / 4K (&gt;720p best available)</option>
+            </select>
+          </div>
           <button class="btn btn-accent btn-full" id="btn-ingest-url" type="button" style="margin-top:10px;">Fetch &amp; AI Clip Stream</button>
+          <div class="ingest-progress hidden" id="ingest-progress">
+            <div class="row-between" style="margin-bottom:4px;">
+              <span class="mono-sm" id="ingest-progress-speed">0.0 MB/s · 0.0 Mbps</span>
+              <span class="mono-sm" id="ingest-progress-pct">0%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="ingest-progress-fill" style="width:0%"></div>
+            </div>
+            <div class="row-between" style="margin-top:4px;">
+              <span class="muted-xs" id="ingest-progress-msg">Starting...</span>
+              <span class="muted-xs" id="ingest-progress-meta"></span>
+            </div>
+          </div>
         </div>
 
         <div class="modal-divider">OR</div>
@@ -471,7 +658,11 @@
         <button class="btn-icon" id="close-settings" type="button" aria-label="Close modal">✕</button>
       </div>
       <div class="modal-body">
-        <p class="muted-xs" style="margin-bottom:12px;">ClipForge works fully offline with Local Signal AI. Add optional keys below to upgrade viral copywriting with Gemini/OpenAI or enable direct Shorts/Reels API publishing. Saved locally to <code>.env</code>.</p>
+        <p class="muted-xs" style="margin-bottom:12px;">ClipForge works offline with Local Signal AI. Add optional keys below to connect your YouTube &amp; Instagram accounts, upgrade viral copy with Gemini/OpenAI, and set your default bouncing watermark. Saved locally to <code>.env</code>.</p>
+        <div class="field-group">
+          <label class="field-label-sm" for="set-wm-channel">Default Channel Name (Bouncing Watermark)</label>
+          <input id="set-wm-channel" class="input" type="text" placeholder="e.g. @YourChannelName" />
+        </div>
         <div class="field-group">
           <label class="field-label-sm" for="set-gemini">Gemini API Key</label>
           <input id="set-gemini" class="input" type="password" placeholder="Leave blank to keep current" />
@@ -491,16 +682,25 @@
           </div>
         </div>
         <div class="field-group">
-          <label class="field-label-sm" for="set-yt-refresh">YouTube Refresh Token</label>
-          <input id="set-yt-refresh" class="input" type="password" placeholder="Optional" />
+          <div class="row-between" style="margin-bottom:4px;">
+            <label class="field-label-sm" for="set-yt-refresh" style="margin:0;">YouTube Refresh Token</label>
+            <span class="muted-xs" id="acct-yt-status"></span>
+          </div>
+          <div class="row-gap">
+            <input id="set-yt-refresh" class="input" type="password" placeholder="Auto-filled by Connect button" />
+            <button class="btn btn-primary-subtle" id="btn-connect-yt" type="button" style="white-space:nowrap;">Connect YT</button>
+          </div>
         </div>
         <div class="field-group controls-grid">
           <div>
             <label class="field-label-sm" for="set-ig-token">Instagram Access Token</label>
-            <input id="set-ig-token" class="input" type="password" placeholder="Optional" />
+            <input id="set-ig-token" class="input" type="password" placeholder="Meta token (reels publish)" />
           </div>
           <div>
-            <label class="field-label-sm" for="set-ig-user">Instagram User ID</label>
+            <div class="row-between" style="margin-bottom:4px;">
+              <label class="field-label-sm" for="set-ig-user" style="margin:0;">Instagram User ID</label>
+              <span class="muted-xs" id="acct-ig-status"></span>
+            </div>
             <input id="set-ig-user" class="input" type="text" placeholder="Optional" />
           </div>
         </div>

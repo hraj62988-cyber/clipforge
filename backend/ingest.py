@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import numpy as np
@@ -52,12 +53,16 @@ def probe_video(video_path: Path) -> dict:
             fps = round(float(raw), 2)
 
     duration = float(fmt.get("duration") or (video_stream.get("duration") if video_stream else 0.0) or 0.0)
+    video_codec = str((video_stream or {}).get("codec_name") or "").lower()
+    audio_codec = str((audio_stream or {}).get("codec_name") or "").lower()
     return {
         "width": width,
         "height": height,
         "fps": fps if fps > 0 else 30.0,
         "duration": round(duration, 2),
         "has_audio": audio_stream is not None,
+        "video_codec": video_codec,
+        "audio_codec": audio_codec,
     }
 
 
@@ -257,33 +262,186 @@ def generate_demo_stream(project_id: str) -> SourceMetadata:
     )
 
 
+def is_aria2_available() -> bool:
+    """Return True if aria2c is installed on PATH for multi-connection downloads."""
+    return shutil.which("aria2c") is not None
+
+
+def build_format_selector(quality_mode: str = "1080p") -> str:
+    """Build a yt-dlp format selector that strictly prefers resolutions above 720p.
+
+    Prefers H.264/AAC MP4 first so FFmpeg can remux/trim instantaneously via stream copy
+    without slow CPU re-encoding. Falls back to any codec >720p, and only drops to best
+    available if the source video itself has no stream taller than 720p.
+    """
+    if quality_mode == "max_hd":
+        return (
+            "bestvideo[vcodec^=avc1][height>720][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height>720]+bestaudio/"
+            "best[height>720]/"
+            "bestvideo+bestaudio/"
+            "best"
+        )
+    # Default "1080p": strictly >720p, preferring 1080p H.264/AAC for speed + compatibility
+    return (
+        "bestvideo[vcodec^=avc1][height>720][height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[vcodec^=avc1][height>720][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[height>720][height<=1080]+bestaudio/"
+        "bestvideo[height>720]+bestaudio/"
+        "best[height>720]/"
+        "bestvideo+bestaudio/"
+        "best"
+    )
+
+
+def build_turbo_ydl_opts(
+    out_template: str,
+    fmt: Optional[str] = None,
+    use_aria2: bool = False,
+    progress_hook: Optional[Callable[[dict], None]] = None,
+    extra_opts: Optional[dict] = None,
+) -> dict:
+    """Configure yt-dlp for maximum download throughput above 720p."""
+    ydl_opts: dict = {
+        "merge_output_format": "mp4",
+        "outtmpl": out_template,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "no_color": True,
+        "retries": 8,
+        "fragment_retries": 10,
+        "file_access_retries": 5,
+        "concurrent_fragment_downloads": 16,
+        "http_chunk_size": 10 * 1024 * 1024,  # 10 MB chunks bypass YouTube throttling
+        "buffersize": 1024 * 1024,            # 1 MB socket read buffer
+        "hls_prefer_native": True,
+        "socket_timeout": 20,
+        "continuedl": True,
+    }
+    if fmt:
+        ydl_opts["format"] = fmt
+    if use_aria2:
+        # Use aria2c 16-connection acceleration for DASH/HTTPS streams while keeping
+        # native 16-thread fragment downloading for HLS/m3u8 streams (more reliable).
+        ydl_opts["external_downloader"] = {
+            "default": "aria2c",
+            "m3u8": "native",
+            "m3u8_native": "native",
+        }
+        ydl_opts["external_downloader_args"] = {
+            "aria2c": [
+                "-x", "16",
+                "-s", "16",
+                "-k", "1M",
+                "--min-split-size=1M",
+                "--max-connection-per-server=16",
+                "--file-allocation=none",
+                "--optimize-concurrent-downloads=true",
+                "--summary-interval=1",
+            ]
+        }
+    if progress_hook:
+        ydl_opts["progress_hooks"] = [progress_hook]
+    if extra_opts:
+        ydl_opts.update(extra_opts)
+    return ydl_opts
+
+
+def _can_stream_copy_mp4(meta: dict) -> bool:
+    """Return True when video/audio codecs are already browser-safe MP4 codecs."""
+    vcodec = (meta.get("video_codec") or "").lower()
+    acodec = (meta.get("audio_codec") or "").lower()
+    video_ok = vcodec in ("h264", "avc1")
+    audio_ok = (not meta.get("has_audio")) or acodec in ("aac", "mp4a")
+    return video_ok and audio_ok
+
+
 def ingest_from_url(
     url: str,
     streamer_name: Optional[str] = None,
     max_duration_sec: int = 600,
+    quality_mode: str = "1080p",
+    progress_callback: Optional[Callable[[dict], None]] = None,
 ) -> SourceMetadata:
-    """Download a live stream snippet or VOD using yt-dlp into a new project folder."""
+    """Download a live stream snippet or VOD (>720p preferred) using turbo yt-dlp / aria2c."""
     project_id = uuid.uuid4().hex[:10]
     proj_dir = PROJECTS_DIR / project_id
     proj_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(proj_dir / "source.%(ext)s")
 
-    def _attempt_download(extra_opts: dict, fmt: Optional[str]) -> dict:
-        ydl_opts = {
-            "merge_output_format": "mp4",
-            "outtmpl": out_template,
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "no_color": True,
-            "retries": 5,
-            "fragment_retries": 5,
-            "concurrent_fragment_downloads": 4,
-            "socket_timeout": 25,
-            **extra_opts,
-        }
-        if fmt:
-            ydl_opts["format"] = fmt
+    aria2_ready = is_aria2_available()
+    active_engine = "aria2c 16×" if aria2_ready else "yt-dlp 16× chunked"
+
+    def _emit(payload: dict) -> None:
+        if progress_callback:
+            try:
+                progress_callback({"engine": active_engine, **payload})
+            except Exception:
+                pass
+
+    stream_progress: dict[str, tuple[float, float, float]] = {}
+
+    def _make_progress_hook(engine_label: str) -> Callable[[dict], None]:
+        def _hook(d: dict) -> None:
+            status = d.get("status")
+            fname = str(d.get("filename") or "main")
+            if status == "downloading":
+                downloaded = float(d.get("downloaded_bytes") or 0.0)
+                total = float(d.get("total_bytes") or d.get("total_bytes_estimate") or 0.0)
+                speed = float(d.get("speed") or 0.0)
+                eta = d.get("eta")
+                stream_progress[fname] = (downloaded, total, speed)
+
+                sum_dl = sum(v[0] for v in stream_progress.values())
+                sum_tot = sum(v[1] for v in stream_progress.values())
+                pct = round(min(99.0, (sum_dl / sum_tot) * 100.0), 1) if sum_tot > 0 else 0.0
+                mb_s = round(speed / (1024 * 1024), 2) if speed > 0 else 0.0
+                mbps = round((speed * 8) / 1_000_000, 1) if speed > 0 else 0.0
+                _emit({
+                    "phase": "downloading",
+                    "engine": engine_label,
+                    "percent": pct,
+                    "speed_bytes_per_sec": round(speed, 1),
+                    "speed_mb_s": mb_s,
+                    "speed_mbps": mbps,
+                    "downloaded_mb": round(sum_dl / (1024 * 1024), 2),
+                    "total_mb": round(sum_tot / (1024 * 1024), 2) if sum_tot > 0 else 0.0,
+                    "eta_sec": int(eta) if isinstance(eta, (int, float)) else None,
+                    "message": (
+                        f"Downloading ({engine_label}): {mb_s:.2f} MB/s ({mbps:.1f} Mbps)"
+                        if mb_s > 0
+                        else f"Downloading ({engine_label})..."
+                    ),
+                })
+            elif status == "finished":
+                downloaded = float(d.get("downloaded_bytes") or d.get("total_bytes") or 0.0)
+                stream_progress[fname] = (downloaded, downloaded, 0.0)
+                _emit({
+                    "phase": "merging",
+                    "engine": engine_label,
+                    "percent": 95.0,
+                    "message": "Download finished — preparing video...",
+                })
+        return _hook
+
+    def _attempt_download(extra_opts: dict, fmt: Optional[str], use_aria2: bool) -> dict:
+        nonlocal active_engine
+        engine_label = "aria2c 16×" if use_aria2 else "yt-dlp 16× chunked"
+        active_engine = engine_label
+        stream_progress.clear()
+        _emit({
+            "phase": "resolving",
+            "percent": 2.0,
+            "message": f"Resolving >720p stream ({engine_label})...",
+        })
+        ydl_opts = build_turbo_ydl_opts(
+            out_template=out_template,
+            fmt=fmt,
+            use_aria2=use_aria2,
+            progress_hook=_make_progress_hook(engine_label),
+            extra_opts=extra_opts,
+        )
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             return ydl.extract_info(url, download=True)
 
@@ -291,31 +449,31 @@ def ingest_from_url(
     # 1. Do NOT pass download_ranges to yt-dlp for VOD/video links — it makes FFmpeg pull
     #    signed URLs directly and frequently fails with HTTP 403 (exit code 3436169992).
     # 2. Do NOT set max_filesize — long VODs exceed it and trigger "Requested format is not available".
-    # 3. Include bestvideo+bestaudio on fallbacks so YouTube DASH-only streams download cleanly.
-    h264_1080 = (
-        "bestvideo[vcodec^=avc1][height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-        "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
-    )
-    h264_720 = (
-        "bestvideo[vcodec^=avc1][height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-        "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
-    )
+    # 3. Strictly prefer >720p across all client fallbacks (1080p default, or max HD up to 4K).
+    primary_fmt = build_format_selector(quality_mode)
+    high_hd_fmt = build_format_selector("max_hd")
     attempts: list[tuple[str, dict, Optional[str]]] = [
-        ("default", {}, h264_1080),
-        ("visionos", {"extractor_args": {"youtube": {"player_client": ["visionos"]}}}, h264_1080),
-        ("android_vr", {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}}, h264_720),
-        ("auto", {"extractor_args": {"youtube": {"player_client": ["tv", "web"]}}}, None),
+        ("default", {}, primary_fmt),
+        ("visionos", {"extractor_args": {"youtube": {"player_client": ["visionos"]}}}, primary_fmt),
+        ("android_vr", {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}}, primary_fmt),
+        ("auto", {"extractor_args": {"youtube": {"player_client": ["tv", "web"]}}}, high_hd_fmt),
     ]
     info = None
     errors: list[str] = []
     for label, extra, fmt in attempts:
-        for old in proj_dir.glob("source.*"):
-            old.unlink(missing_ok=True)
-        try:
-            info = _attempt_download(extra, fmt)
+        # Try aria2c first if installed; automatically retry same attempt with native 16x if it fails
+        engine_modes = [True, False] if aria2_ready else [False]
+        for use_aria2 in engine_modes:
+            for old in proj_dir.glob("source.*"):
+                old.unlink(missing_ok=True)
+            try:
+                info = _attempt_download(extra, fmt, use_aria2)
+                break
+            except Exception as exc:
+                mode_tag = "aria2c" if use_aria2 else "native"
+                errors.append(f"[{label}/{mode_tag}] {_strip_ansi(str(exc))}")
+        if info is not None:
             break
-        except Exception as exc:
-            errors.append(f"[{label}] {_strip_ansi(str(exc))}")
 
     if info is None:
         combined = " | ".join(errors) if errors else "Download failed"
@@ -332,30 +490,71 @@ def ingest_from_url(
     downloaded = candidates[0]
     final_path = proj_dir / "source.mp4"
 
-    # Trim locally with FFmpeg if longer than max_duration_sec, and ensure mp4 H.264/AAC
+    # Trim / remux locally with FFmpeg — use instant stream copy when codecs are already H.264/AAC!
     raw_meta = probe_video(downloaded)
     needs_trim = max_duration_sec > 0 and raw_meta["duration"] > max_duration_sec + 1.0
     if downloaded != final_path or needs_trim:
         temp_out = proj_dir / "source_trimmed.mp4"
+        can_copy = _can_stream_copy_mp4(raw_meta)
+        _emit({
+            "phase": "remuxing",
+            "percent": 96.0,
+            "message": (
+                "Fast stream-copy remux (<1s)..."
+                if can_copy
+                else "Optimizing video codec to MP4 (H.264)..."
+            ),
+        })
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(downloaded)]
         if needs_trim:
             cmd += ["-t", str(max_duration_sec)]
-        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(temp_out)]
-        subprocess.run(cmd, check=True)
+        if can_copy:
+            cmd += ["-c", "copy", "-movflags", "+faststart", str(temp_out)]
+        else:
+            cmd += [
+                "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+                str(temp_out),
+            ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 and can_copy:
+            # Rare container edge case: fall back to fast H.264 re-encode
+            fallback_cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(downloaded)]
+            if needs_trim:
+                fallback_cmd += ["-t", str(max_duration_sec)]
+            fallback_cmd += [
+                "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+                str(temp_out),
+            ]
+            subprocess.run(fallback_cmd, check=True)
+        elif proc.returncode != 0:
+            raise RuntimeError(f"FFmpeg processing failed: {proc.stderr.strip()[:400]}")
         downloaded.unlink(missing_ok=True)
         temp_out.replace(final_path)
 
+    _emit({
+        "phase": "analyzing",
+        "percent": 98.0,
+        "message": "Extracting audio waveform & detecting highlights...",
+    })
     meta = probe_video(final_path)
     waveform = extract_waveform(final_path, bins=160)
     detected_streamer = sanitize_streamer_name(
         streamer_name or info.get("uploader") or info.get("channel") or info.get("creator"),
         "Featured Streamer",
     )
+    from .copywriter import detect_language
+    title_str = str(info.get("title") or "Live Stream Recording")[:120]
+    detected_lang = detect_language(
+        f"{title_str} {info.get('description') or ''}"[:400],
+        hint=info.get("language"),
+    )
     return SourceMetadata(
         project_id=project_id,
         source_type="url",
         source_url=url,
-        title=str(info.get("title") or "Live Stream Recording")[:120],
+        title=title_str,
         streamer_name=detected_streamer,
         platform=detect_platform(url),
         filename=final_path.name,
@@ -365,6 +564,7 @@ def ingest_from_url(
         height=meta["height"],
         fps=meta["fps"],
         has_audio=meta["has_audio"],
+        detected_language=detected_lang,
         waveform=waveform,
         created_at=datetime.now(timezone.utc).isoformat(),
     )
@@ -410,6 +610,8 @@ def ingest_from_upload(
     meta = probe_video(final_path)
     waveform = extract_waveform(final_path, bins=160)
     clean_title = (title or Path(original_filename).stem.replace("_", " ").replace("-", " ")).strip()
+    from .copywriter import detect_language
+    detected_lang = detect_language(clean_title)
     return SourceMetadata(
         project_id=project_id,
         source_type="upload",
@@ -424,6 +626,7 @@ def ingest_from_upload(
         height=meta["height"],
         fps=meta["fps"],
         has_audio=meta["has_audio"],
+        detected_language=detected_lang,
         waveform=waveform,
         created_at=datetime.now(timezone.utc).isoformat(),
     )

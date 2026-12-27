@@ -7,8 +7,58 @@ import numpy as np
 
 from .captions import CAPTION_PRESETS, build_words_from_transcript
 from .compliance import evaluate_compliance
+from .config import get_runtime_settings
 from .copywriter import generate_local_copy
-from .models import ClipCategory, ClipSegment, LayoutMode, SourceMetadata
+from .models import ClipCategory, ClipSegment, HookConfig, LayoutMode, SourceMetadata, WatermarkConfig
+
+
+def find_best_hook_window(
+    waveform: list[float],
+    source_duration: float,
+    clip_start: float,
+    clip_end: float,
+    hook_duration: float = 3.0,
+) -> tuple[float, float]:
+    """Find the most engaging N-second slice inside [clip_start, clip_end].
+
+    Returns (start_offset_relative_to_clip, clamped_hook_duration).
+    When the clip is longer than 8s, skips the opening 2s so the teaser pulls
+    a genuine peak moment from later in the clip instead of repeating 0-3s.
+    """
+    clip_dur = max(1.0, float(clip_end) - float(clip_start))
+    h_dur = round(min(hook_duration, max(1.0, clip_dur * 0.45)), 2)
+    if clip_dur <= h_dur + 0.5 or not waveform or source_duration <= 0:
+        return 0.0, h_dur
+
+    n_bins = len(waveform)
+    sec_per_bin = source_duration / n_bins
+    win_bins = max(1, int(round(h_dur / sec_per_bin)))
+
+    # Avoid picking seconds 0..2 as the teaser if there's plenty of clip left
+    min_abs_start = clip_start + (2.0 if clip_dur > 8.0 else 0.0)
+    max_abs_start = max(min_abs_start, clip_end - h_dur)
+
+    i_start = max(0, min(n_bins - 1, int(min_abs_start / sec_per_bin)))
+    i_end = max(i_start + 1, min(n_bins, int(np.ceil(max_abs_start / sec_per_bin)) + win_bins))
+
+    best_idx = i_start
+    best_score = -1.0
+    wf = np.array(waveform, dtype=np.float32)
+
+    last_candidate = max(i_start, i_end - win_bins)
+    for i in range(i_start, last_candidate + 1):
+        seg = wf[i : min(n_bins, i + win_bins)]
+        if seg.size == 0:
+            continue
+        # Favor sharp peak energy + sustained loudness + dynamic punch
+        score = 0.55 * float(np.max(seg)) + 0.30 * float(np.mean(seg)) + 0.15 * float(np.std(seg))
+        if score > best_score:
+            best_score = score
+            best_idx = i
+
+    abs_start = best_idx * sec_per_bin
+    rel_offset = max(0.0, min(round(clip_dur - h_dur, 2), round(abs_start - clip_start, 2)))
+    return rel_offset, h_dur
 
 
 DEMO_TRANSCRIPTS: list[tuple[str, ClipCategory, str, str]] = [
@@ -79,6 +129,7 @@ async def detect_highlights(
     wf = np.array(source.waveform if source.waveform else [0.25] * 120, dtype=np.float32)
     n_bins = len(wf)
     sec_per_bin = duration / n_bins
+    default_wm_text = str(get_runtime_settings().get("watermark_channel_name") or "").strip()
 
     # For very short videos, emit one full highlight clip
     if duration <= max_clip_sec:
@@ -152,7 +203,21 @@ async def detect_highlights(
             transcript=transcript,
             source_title=source.title,
             tone="hype" if category in ("Clutch", "Reaction") else ("debate" if category == "Hot Take" else "funny"),
+            language=source.detected_language,
         )
+        hook_offset, hook_dur = find_best_hook_window(source.waveform, duration, s, e, 3.0)
+        hook_cfg = HookConfig(
+            enabled=True,
+            start_offset=hook_offset,
+            duration=hook_dur,
+            label=copy_pack.hook_text[:52],
+            flash_transition=True,
+        )
+        wm_cfg = WatermarkConfig(
+            enabled=True,
+            text=default_wm_text,
+        )
+
         style_copy = default_style.model_copy(deep=True)
         # Vary preset slightly across demo clips to showcase prompt styles immediately
         if source.source_type == "demo":
@@ -176,6 +241,8 @@ async def detect_highlights(
             words=words,
             style=style_copy,
             copy_pack=copy_pack,
+            hook=hook_cfg,
+            watermark=wm_cfg,
         )
         clip.compliance = evaluate_compliance(clip, source)
         clips.append(clip)

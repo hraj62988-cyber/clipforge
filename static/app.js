@@ -6,10 +6,13 @@
     presets: [],
     settings: {},
     activeClipId: null,
+    selectedClipIds: new Set(),
+    scheduleItems: [],
     activeTone: "hype",
     overlayMode: "youtube",
     rafId: null,
     lastChunkKey: "",
+    wmStartTs: performance.now(),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -87,6 +90,9 @@
       // Auto-load demo stream so studio opens alive & ready
       const proj = await api("/api/ingest/demo", { method: "POST" });
       loadProject(proj);
+      initScheduleDefaultTime();
+      loadSchedule();
+      refreshAccountStatuses();
       startPreviewLoop();
     } catch (err) {
       toast(`Startup error: ${err.message}`);
@@ -110,15 +116,30 @@
     const igBadge = $("ig-api-badge");
     igBadge.textContent = s.instagram_configured ? "API Connected" : "Manual Ready";
     igBadge.className = `status-badge ${s.instagram_configured ? "" : "warn"}`;
+
+    const engBadge = $("ingest-engine-badge");
+    if (engBadge) {
+      engBadge.textContent = s.download_engine || "yt-dlp 16× chunked";
+      engBadge.title = s.aria2_installed
+        ? "aria2c 16-connection multi-thread downloader active"
+        : "Install aria2 (e.g. winget install aria2.aria2) for even faster multi-connection downloads";
+    }
+    const wmField = $("set-wm-channel");
+    if (wmField && s.watermark_channel_name && !wmField.value) {
+      wmField.value = s.watermark_channel_name;
+    }
   }
 
   function loadProject(project) {
     state.project = project;
     state.activeClipId = project.clips[0]?.id || null;
+    state.selectedClipIds.clear();
 
     $("source-title").textContent = project.source.title;
     $("source-sub").textContent = `${project.source.streamer_name} · ${project.source.platform} · ${fmtTime(project.source.duration)} · ${project.source.width}×${project.source.height}`;
     $("clips-count-label").textContent = `${project.clips.length} moments ranked`;
+    const langBadge = $("detected-lang-badge");
+    if (langBadge) langBadge.textContent = `Auto: ${(project.source.detected_language || "en").toUpperCase()}`;
 
     const video = $("source-video");
     video.src = project.source.video_url;
@@ -127,36 +148,66 @@
 
     renderClipsList();
     renderWaveform();
+    updateSelectionLabels();
     if (activeClip()) {
       selectClip(activeClip().id, true);
     }
   }
 
   /* ── Clips Rail & Waveform ────────────────────────────────── */
+  function updateSelectionLabels() {
+    const count = state.selectedClipIds.size;
+    const total = state.project?.clips?.length || 0;
+    const lbl = $("selected-clips-label");
+    if (lbl) lbl.textContent = `${count} selected`;
+    const allChk = $("chk-select-all-clips");
+    if (allChk) allChk.checked = total > 0 && count === total;
+    const target = $("sched-target-label");
+    if (target) {
+      target.textContent = count > 0
+        ? `Ready to schedule ${count} selected clip${count === 1 ? "" : "s"}.`
+        : "No checkboxes ticked — will schedule the currently active clip.";
+    }
+  }
+
   function renderClipsList() {
     const wrap = $("clips-list");
     wrap.innerHTML = "";
     if (!state.project) return;
 
     state.project.clips.forEach((clip) => {
-      const card = document.createElement("button");
-      card.type = "button";
+      const card = document.createElement("div");
       card.className = `clip-card ${clip.id === state.activeClipId ? "active" : ""}`;
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
+      const checked = state.selectedClipIds.has(clip.id) ? "checked" : "";
+      const hookTag = clip.hook?.enabled ? ` · 🎣${(clip.hook.duration || 3).toFixed(0)}s` : "";
       card.innerHTML = `
-        <div class="clip-card-top">
-          <span class="clip-cat">${clip.category}</span>
+        <div class="clip-card-head">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <input type="checkbox" class="clip-select-chk" data-clip-id="${clip.id}" ${checked} aria-label="Select clip for scheduling" />
+            <span class="clip-cat">${clip.category}</span>
+          </div>
           <span class="clip-score ${clip.virality_score < 82 ? "mid" : ""}">VIRAL ${clip.virality_score}</span>
         </div>
         <div class="clip-title">${clip.title}</div>
         <div class="clip-meta-row">
           <span>${fmtTime(clip.start)} → ${fmtTime(clip.end)}</span>
-          <span>${clip.duration.toFixed(1)}s</span>
+          <span>${clip.duration.toFixed(1)}s${hookTag}</span>
         </div>
         <div class="clip-reason">${clip.reason}</div>
       `;
+      const chk = card.querySelector(".clip-select-chk");
+      chk.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (chk.checked) state.selectedClipIds.add(clip.id);
+        else state.selectedClipIds.delete(clip.id);
+        updateSelectionLabels();
+      });
       card.addEventListener("click", () => selectClip(clip.id, true));
       wrap.appendChild(card);
     });
+    updateSelectionLabels();
   }
 
   function renderWaveform() {
@@ -187,6 +238,29 @@
       band.style.width = `${Math.max(1.2, ((clip.end - clip.start) / dur) * 100)}%`;
       markers.appendChild(band);
     });
+  }
+
+  function populateHookWmTab(clip) {
+    const h = clip.hook || { enabled: true, start_offset: 0, duration: 3, label: "", flash_transition: true };
+    const maxOff = Math.max(0.5, clip.duration - (h.duration || 3));
+    $("hook-enabled").checked = h.enabled !== false;
+    $("hook-offset").max = maxOff.toFixed(1);
+    $("hook-offset").value = Math.min(maxOff, h.start_offset || 0).toFixed(1);
+    $("hook-offset-val").textContent = `${Number($("hook-offset").value).toFixed(1)}s`;
+    $("hook-duration").value = (h.duration || 3).toFixed(1);
+    $("hook-label").value = h.label || "";
+    $("hook-flash").checked = h.flash_transition !== false;
+
+    const wm = clip.watermark || { enabled: true, text: "", opacity: 0.65, font_size: 36, speed: 1.0, color: "#FFFFFF" };
+    $("wm-enabled").checked = wm.enabled !== false;
+    $("wm-text").value = wm.text || "";
+    $("wm-color").value = wm.color || "#FFFFFF";
+    $("wm-font-size").value = wm.font_size || 36;
+    $("wm-size-val").textContent = `${$("wm-font-size").value}px`;
+    $("wm-opacity").value = wm.opacity ?? 0.65;
+    $("wm-opacity-val").textContent = `${Math.round(Number($("wm-opacity").value) * 100)}%`;
+    $("wm-speed").value = wm.speed ?? 1.0;
+    $("wm-speed-val").textContent = `${Number($("wm-speed").value).toFixed(1)}×`;
   }
 
   function selectClip(clipId, seekVideo = false) {
@@ -226,6 +300,9 @@
     document.querySelectorAll(".preset-card").forEach((el) => {
       el.classList.toggle("active", el.dataset.presetId === st.preset_id);
     });
+
+    // Update Hook & Watermark Tab
+    populateHookWmTab(clip);
 
     // Update Copy Tab
     populateCopyTab(clip);
@@ -435,6 +512,56 @@
         } else {
           // Center punch-in 9:16 crop
           drawCover(ctx, video, 0, 0, vw, vh, 0, 0, cw, ch);
+        }
+
+        // Live bouncing channel name watermark (matches FFmpeg triangle-wave bounce)
+        const wm = clip.watermark;
+        const wmText = ((wm?.text || "") || (state.settings?.watermark_channel_name || "")).trim();
+        if (wm?.enabled !== false && wmText) {
+          const spd = Math.max(0.2, Math.min(4.0, Number(wm?.speed) || 1.0));
+          const vx = Math.max(12, 72 * spd);
+          const vy = Math.max(10, 49 * spd);
+          const tSec = (performance.now() - state.wmStartTs) / 1000;
+          const fs = Math.max(10, Math.round((Number(wm?.font_size) || 36) * 0.5));
+          ctx.save();
+          ctx.font = `700 ${fs}px "Plus Jakarta Sans", sans-serif`;
+          const tw = ctx.measureText(wmText).width;
+          const th = fs + 6;
+          const maxX = Math.max(10, cw - tw - 24);
+          const maxY = Math.max(10, ch - th - 24);
+          const mx = (tSec * vx + 20) % (2 * maxX);
+          const my = (tSec * vy + 80) % (2 * maxY);
+          const wx = Math.abs(mx - maxX) + 12;
+          const wy = Math.abs(my - maxY) + 12;
+          const op = Math.max(0.15, Math.min(1.0, Number(wm?.opacity) || 0.65));
+
+          ctx.globalAlpha = op * 0.42;
+          ctx.fillStyle = "#000000";
+          ctx.fillRect(wx - 6, wy - 4, tw + 12, th + 2);
+          ctx.globalAlpha = op;
+          ctx.fillStyle = wm?.color || "#FFFFFF";
+          ctx.shadowColor = "rgba(0,0,0,0.85)";
+          ctx.shadowBlur = 4;
+          ctx.textBaseline = "top";
+          ctx.fillText(wmText, wx, wy);
+          ctx.restore();
+        }
+
+        // Subtle live badge when inside the selected 3s front-hook window
+        if (clip.hook?.enabled) {
+          const hs = clip.start + (Number(clip.hook.start_offset) || 0);
+          const he = hs + (Number(clip.hook.duration) || 3.0);
+          if (video.currentTime >= hs && video.currentTime <= he) {
+            ctx.save();
+            ctx.fillStyle = "rgba(0,0,0,0.72)";
+            ctx.fillRect(cw / 2 - 115, 76, 230, 30);
+            ctx.font = '800 13px "Plus Jakarta Sans", sans-serif';
+            ctx.fillStyle = "#FACC15";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText("3s FRONT HOOK SOURCE", cw / 2, 91);
+            ctx.restore();
+          }
         }
 
         // Update timecode & waveform playhead
@@ -772,6 +899,7 @@
       const clip = activeClip();
       if (!clip) return;
       try {
+        const langChoice = $("copy-language-select")?.value || "auto";
         const updated = await api(
           `/api/projects/${state.project.source.project_id}/clips/${clip.id}/regenerate-copy`,
           {
@@ -780,12 +908,13 @@
             body: JSON.stringify({
               tone: state.activeTone,
               custom_angle: $("custom-angle-input").value.trim() || null,
+              language: langChoice === "auto" ? null : langChoice,
             }),
           }
         );
         replaceClipInState(updated);
         populateCopyTab(updated);
-        toast("Generated fresh viral title & caption pack", "ok");
+        toast("Generated fresh algorithm-optimized copy!", "ok");
       } catch (err) {
         toast(err.message);
       }
@@ -882,34 +1011,93 @@
     $("btn-open-settings").addEventListener("click", () => $("modal-settings").classList.remove("hidden"));
     $("close-settings").addEventListener("click", () => $("modal-settings").classList.add("hidden"));
 
-    // Ingest URL
+    // Ingest URL (turbo background job with live speed & progress)
     $("btn-ingest-url").addEventListener("click", async () => {
       const url = $("ingest-url-input").value.trim();
       const status = $("ingest-status");
+      const progressBox = $("ingest-progress");
+      const speedEl = $("ingest-progress-speed");
+      const pctEl = $("ingest-progress-pct");
+      const fillEl = $("ingest-progress-fill");
+      const msgEl = $("ingest-progress-msg");
+      const metaEl = $("ingest-progress-meta");
+      const btn = $("btn-ingest-url");
+
       if (!url) {
         status.className = "ingest-status error";
         status.textContent = "Please paste a valid Twitch, YouTube, or Kick URL.";
         return;
       }
-      status.className = "ingest-status";
-      status.textContent = "Downloading stream segment via yt-dlp & analyzing audio peaks...";
+
+      status.className = "ingest-status hidden";
+      progressBox.classList.remove("hidden");
+      speedEl.textContent = "Starting...";
+      pctEl.textContent = "1%";
+      fillEl.style.width = "1%";
+      msgEl.textContent = "Resolving >720p stream...";
+      metaEl.textContent = "";
+      btn.disabled = true;
+
       try {
-        const proj = await api("/api/ingest/url", {
+        const startResp = await api("/api/ingest/url/start", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             url,
             streamer_name: $("ingest-streamer-input").value.trim() || null,
             clip_count: Number($("ingest-clip-count").value) || 4,
+            quality_mode: $("ingest-quality-mode")?.value || "1080p",
           }),
         });
-        loadProject(proj);
-        $("modal-ingest").classList.add("hidden");
-        status.classList.add("hidden");
-        toast("Stream clipped into ranked highlights!", "ok");
+        const jobId = startResp.job_id;
+        msgEl.textContent = `Connecting (${startResp.engine})...`;
+
+        while (true) {
+          await new Promise((r) => setTimeout(r, 400));
+          const job = await api(`/api/ingest/jobs/${jobId}`);
+          const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+          pctEl.textContent = `${pct.toFixed(0)}%`;
+          fillEl.style.width = `${pct}%`;
+
+          if (job.speed_mb_s > 0) {
+            speedEl.textContent = `${Number(job.speed_mb_s).toFixed(2)} MB/s · ${Number(job.speed_mbps).toFixed(1)} Mbps`;
+          } else if (job.phase === "merging" || job.phase === "remuxing") {
+            speedEl.textContent = "Processing video...";
+          } else if (job.phase === "analyzing") {
+            speedEl.textContent = "AI clipping...";
+          } else {
+            speedEl.textContent = job.engine || "Turbo download";
+          }
+
+          msgEl.textContent = job.message || "Working...";
+          const parts = [];
+          if (job.total_mb > 0) {
+            parts.push(`${Number(job.downloaded_mb).toFixed(1)} / ${Number(job.total_mb).toFixed(1)} MB`);
+          }
+          if (typeof job.eta_sec === "number" && job.eta_sec >= 0) {
+            parts.push(`ETA ${job.eta_sec}s`);
+          }
+          metaEl.textContent = parts.join(" · ");
+
+          if (job.status === "done" && job.project) {
+            loadProject(job.project);
+            $("modal-ingest").classList.add("hidden");
+            progressBox.classList.add("hidden");
+            status.classList.add("hidden");
+            const resLabel = job.resolution ? ` (${job.resolution})` : "";
+            toast(`Stream clipped into ranked highlights${resLabel}!`, "ok");
+            break;
+          }
+          if (job.status === "error") {
+            throw new Error(job.error || job.message || "Download failed");
+          }
+        }
       } catch (err) {
+        progressBox.classList.add("hidden");
         status.className = "ingest-status error";
         status.textContent = err.message;
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -954,6 +1142,7 @@
 
     // Save API Settings
     $("btn-save-settings").addEventListener("click", async () => {
+      const wmVal = $("set-wm-channel")?.value.trim();
       const payload = {
         GEMINI_API_KEY: $("set-gemini").value.trim() || "__KEEP__",
         OPENAI_API_KEY: $("set-openai").value.trim() || "__KEEP__",
@@ -962,6 +1151,7 @@
         YOUTUBE_REFRESH_TOKEN: $("set-yt-refresh").value.trim() || "__KEEP__",
         INSTAGRAM_ACCESS_TOKEN: $("set-ig-token").value.trim() || "__KEEP__",
         INSTAGRAM_USER_ID: $("set-ig-user").value.trim() || "__KEEP__",
+        WATERMARK_CHANNEL_NAME: wmVal !== undefined ? (wmVal || "") : "__KEEP__",
       };
       try {
         const resp = await api("/api/settings", {
@@ -971,11 +1161,286 @@
         });
         state.settings = resp.settings;
         updateSettingsBadges();
+        refreshAccountStatuses();
         $("modal-settings").classList.add("hidden");
         toast("Settings saved locally to .env", "ok");
       } catch (err) {
         toast(err.message);
       }
+    });
+
+    // 1-Click YouTube OAuth connect
+    $("btn-connect-yt")?.addEventListener("click", async () => {
+      const id = $("set-yt-id").value.trim();
+      const secret = $("set-yt-secret").value.trim();
+      if (id || secret) {
+        try {
+          const resp = await api("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              YOUTUBE_CLIENT_ID: id || "__KEEP__",
+              YOUTUBE_CLIENT_SECRET: secret || "__KEEP__",
+            }),
+          });
+          state.settings = resp.settings;
+        } catch (err) {
+          toast(err.message);
+          return;
+        }
+      }
+      if (!state.settings.youtube_oauth_ready) {
+        toast("Enter & save YouTube Client ID and Client Secret first.");
+        return;
+      }
+      window.open("/api/oauth/youtube/start", "_blank", "width=540,height=680");
+      toast("Complete Google sign-in in the new tab to link YouTube.");
+    });
+
+    // Batch clip selection bar
+    $("chk-select-all-clips")?.addEventListener("change", (ev) => {
+      state.selectedClipIds.clear();
+      if (ev.target.checked && state.project?.clips) {
+        state.project.clips.forEach((c) => state.selectedClipIds.add(c.id));
+      }
+      renderClipsList();
+    });
+    $("btn-jump-schedule")?.addEventListener("click", () => {
+      switchTab("export");
+      $("scheduler-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    // 3s Front Hook controls
+    $("hook-offset")?.addEventListener("input", () => {
+      const v = Number($("hook-offset").value);
+      $("hook-offset-val").textContent = `${v.toFixed(1)}s`;
+      const clip = activeClip();
+      if (clip) {
+        clip.hook = { ...(clip.hook || {}), start_offset: v };
+        $("source-video").currentTime = clip.start + v;
+      }
+    });
+    const collectHookForm = () => ({
+      enabled: $("hook-enabled").checked,
+      start_offset: Number($("hook-offset").value) || 0,
+      duration: Math.max(1, Math.min(6, Number($("hook-duration").value) || 3)),
+      label: $("hook-label").value.trim(),
+      flash_transition: $("hook-flash").checked,
+    });
+    $("btn-save-hook")?.addEventListener("click", () => {
+      patchActiveClip({ hook: collectHookForm() }, "3s front hook saved!");
+    });
+    $("btn-auto-hook")?.addEventListener("click", async () => {
+      const clip = activeClip();
+      if (!clip) return;
+      try {
+        const updated = await api(
+          `/api/projects/${state.project.source.project_id}/clips/${clip.id}/auto-hook`,
+          { method: "POST" }
+        );
+        replaceClipInState(updated);
+        populateHookWmTab(updated);
+        $("source-video").currentTime = updated.start + (updated.hook?.start_offset || 0);
+        toast("Snapped hook to most engaging 3s peak!", "ok");
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    $("btn-hook-all")?.addEventListener("click", async () => {
+      if (!state.project) return;
+      try {
+        const proj = await api(
+          `/api/projects/${state.project.source.project_id}/apply-hook-all`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(collectHookForm()),
+          }
+        );
+        state.project = proj;
+        renderClipsList();
+        toast("Hook settings applied to every clip!", "ok");
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+
+    // Bouncing Channel Watermark controls (live preview updates immediately!)
+    const collectWmForm = () => ({
+      enabled: $("wm-enabled").checked,
+      text: $("wm-text").value.trim(),
+      color: $("wm-color").value || "#FFFFFF",
+      font_size: Number($("wm-font-size").value) || 36,
+      opacity: Number($("wm-opacity").value) || 0.65,
+      speed: Number($("wm-speed").value) || 1.0,
+    });
+    const syncLiveWm = () => {
+      $("wm-size-val").textContent = `${$("wm-font-size").value}px`;
+      $("wm-opacity-val").textContent = `${Math.round(Number($("wm-opacity").value) * 100)}%`;
+      $("wm-speed-val").textContent = `${Number($("wm-speed").value).toFixed(1)}×`;
+      const clip = activeClip();
+      if (clip) clip.watermark = collectWmForm();
+    };
+    ["wm-enabled", "wm-text", "wm-color", "wm-font-size", "wm-opacity", "wm-speed"].forEach((id) => {
+      $(id)?.addEventListener("input", syncLiveWm);
+      $(id)?.addEventListener("change", syncLiveWm);
+    });
+    $("btn-save-wm")?.addEventListener("click", () => {
+      patchActiveClip({ watermark: collectWmForm() }, "Bouncing watermark saved!");
+    });
+    $("btn-wm-all")?.addEventListener("click", async () => {
+      if (!state.project) return;
+      try {
+        const proj = await api(
+          `/api/projects/${state.project.source.project_id}/apply-watermark-all`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(collectWmForm()),
+          }
+        );
+        state.project = proj;
+        toast("Bouncing watermark applied to all clips!", "ok");
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+
+    // Auto-Upload Scheduler Queue
+    $("btn-refresh-schedule")?.addEventListener("click", loadSchedule);
+    $("btn-create-schedule")?.addEventListener("click", async () => {
+      if (!state.project) return;
+      const clipIds = state.selectedClipIds.size > 0
+        ? Array.from(state.selectedClipIds)
+        : (activeClip() ? [activeClip().id] : []);
+      const platforms = [];
+      if ($("sched-plat-yt").checked) platforms.push("youtube");
+      if ($("sched-plat-ig").checked) platforms.push("instagram");
+      if (!clipIds.length) {
+        toast("Select at least one clip first.");
+        return;
+      }
+      if (!platforms.length) {
+        toast("Tick YouTube, Instagram, or both.");
+        return;
+      }
+      const startVal = $("sched-start").value;
+      const startIso = startVal ? new Date(startVal).toISOString() : null;
+      const btn = $("btn-create-schedule");
+      btn.disabled = true;
+      try {
+        const resp = await api("/api/schedule", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            project_id: state.project.source.project_id,
+            clip_ids: clipIds,
+            platforms,
+            mode: "interval",
+            start_at: startIso,
+            interval_hours: Number($("sched-interval").value) || 4,
+            privacy: $("yt-privacy").value || "public",
+            use_native_yt_schedule: $("sched-yt-native").checked,
+            public_video_url: $("ig-public-url").value.trim() || null,
+            auto_generate_copy: $("sched-auto-copy").checked,
+          }),
+        });
+        state.scheduleItems = resp.items || [];
+        renderSchedule();
+        toast(`Scheduled ${(resp.created || []).length} upload job(s)!`, "ok");
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function initScheduleDefaultTime() {
+    const el = $("sched-start");
+    if (!el || el.value) return;
+    const d = new Date(Date.now() + 60 * 60 * 1000);
+    d.setMinutes(0, 0, 0);
+    const pad = (n) => String(n).padStart(2, "0");
+    el.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  async function refreshAccountStatuses() {
+    try {
+      const data = await api("/api/accounts/status");
+      const ytEl = $("acct-yt-status");
+      if (ytEl) {
+        ytEl.textContent = data.youtube?.connected ? `✓ ${data.youtube.name}` : "";
+        ytEl.style.color = data.youtube?.connected ? "var(--green)" : "var(--text-muted)";
+      }
+      const igEl = $("acct-ig-status");
+      if (igEl) {
+        igEl.textContent = data.instagram?.connected ? `✓ ${data.instagram.name}` : "";
+        igEl.style.color = data.instagram?.connected ? "var(--green)" : "var(--text-muted)";
+      }
+    } catch (_) {}
+  }
+
+  async function loadSchedule() {
+    try {
+      const resp = await api("/api/schedule");
+      state.scheduleItems = resp.items || [];
+      renderSchedule();
+    } catch (_) {}
+  }
+
+  function renderSchedule() {
+    const wrap = $("schedule-list");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    const items = state.scheduleItems || [];
+    if (!items.length) {
+      wrap.innerHTML = `<div class="muted-xs" style="padding:4px 0;">No scheduled uploads yet.</div>`;
+      return;
+    }
+    items.slice(0, 20).forEach((item) => {
+      const card = document.createElement("div");
+      card.className = "sched-item";
+      const badgeCls =
+        item.status === "published"
+          ? ""
+          : item.status === "failed" || item.status === "cancelled"
+          ? "fail"
+          : "warn";
+      const when = new Date(item.scheduled_at).toLocaleString();
+      const platLabel = item.platform === "youtube" ? "YT Shorts" : "IG Reels";
+      card.innerHTML = `
+        <div class="sched-item-top">
+          <strong>${platLabel} · ${item.clip_title || item.clip_id}</strong>
+          <span class="status-badge ${badgeCls}">${item.status}</span>
+        </div>
+        <div class="muted-xs">${when}${item.use_native_yt_schedule && item.platform === "youtube" ? " (YT native)" : ""}</div>
+        ${item.error ? `<div class="muted-xs" style="color:#fecaca;margin-top:3px;">${item.error}</div>` : ""}
+        ${item.result_url ? `<a class="link-btn" href="${item.result_url}" target="_blank" rel="noopener">Open post ↗</a>` : ""}
+        <div class="sched-actions">
+          ${item.status !== "published" && item.status !== "cancelled" ? `<button class="btn btn-xs btn-primary-subtle" data-retry="${item.id}" type="button">Upload Now</button>` : ""}
+          ${item.status === "scheduled" || item.status === "failed" ? `<button class="btn btn-xs btn-ghost" data-cancel="${item.id}" type="button">Cancel</button>` : ""}
+        </div>
+      `;
+      card.querySelector("[data-retry]")?.addEventListener("click", async () => {
+        try {
+          await api(`/api/schedule/${item.id}/retry`, { method: "POST" });
+          loadSchedule();
+          toast("Triggered upload job", "ok");
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+      card.querySelector("[data-cancel]")?.addEventListener("click", async () => {
+        try {
+          await api(`/api/schedule/${item.id}`, { method: "DELETE" });
+          loadSchedule();
+          toast("Cancelled scheduled post");
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+      wrap.appendChild(card);
     });
   }
 

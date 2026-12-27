@@ -2,39 +2,63 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import os
 import shutil
+import threading
 import uuid
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .analyzer import detect_highlights
+from .analyzer import detect_highlights, find_best_hook_window
 from .captions import build_words_from_transcript, generate_ass, generate_srt, list_presets, parse_style_prompt
 from .compliance import auto_fix_clip_compliance, evaluate_compliance
 from .config import EXPORTS_DIR, PROJECTS_DIR, STATIC_DIR, UPLOADS_DIR, get_runtime_settings, update_env_values
 from .copywriter import generate_viral_copy
-from .ingest import generate_demo_stream, ingest_from_upload, ingest_from_url
+from .ingest import generate_demo_stream, ingest_from_upload, ingest_from_url, is_aria2_available
 from .models import (
     ClipSegment,
     ClipUpdateRequest,
     CopyRegenerateRequest,
+    HookConfig,
     IngestUrlRequest,
     LayoutMode,
     ProjectState,
     PublishRequest,
+    ScheduleCreateRequest,
     SettingsUpdateRequest,
     StylePromptRequest,
+    WatermarkConfig,
 )
-from .publisher import publish_to_instagram, publish_to_youtube
+from .publisher import (
+    build_youtube_oauth_url,
+    exchange_youtube_oauth_code,
+    fetch_connected_accounts,
+    publish_to_instagram,
+    publish_to_youtube,
+)
 from .renderer import render_vertical_clip
+from .scheduler import cancel_post, enqueue_posts, execute_post, list_posts, start_scheduler, stop_scheduler
 
-app = FastAPI(title="ClipForge AI Stream Clipper", version="1.0.0")
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    start_scheduler()
+    try:
+        yield
+    finally:
+        stop_scheduler()
+
+
+app = FastAPI(title="ClipForge AI Stream Clipper", version="1.1.0", lifespan=_lifespan)
 
 
 def _project_json_path(project_id: str) -> Path:
@@ -128,14 +152,124 @@ async def ingest_demo() -> ProjectState:
     return state
 
 
+_INGEST_JOBS: dict[str, dict] = {}
+_INGEST_JOBS_LOCK = threading.Lock()
+
+
+def _update_ingest_job(job_id: str, **fields) -> None:
+    with _INGEST_JOBS_LOCK:
+        job = _INGEST_JOBS.get(job_id)
+        if job is not None:
+            job.update(fields)
+
+
+def _prune_ingest_jobs(max_keep: int = 25) -> None:
+    with _INGEST_JOBS_LOCK:
+        if len(_INGEST_JOBS) <= max_keep:
+            return
+        keys = list(_INGEST_JOBS.keys())[:-max_keep]
+        for k in keys:
+            if _INGEST_JOBS.get(k, {}).get("status") in ("done", "error"):
+                _INGEST_JOBS.pop(k, None)
+
+
+def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
+    try:
+        def _on_progress(data: dict) -> None:
+            _update_ingest_job(job_id, **data)
+
+        source = ingest_from_url(
+            url=req.url.strip(),
+            streamer_name=req.streamer_name,
+            max_duration_sec=req.max_duration_sec,
+            quality_mode=req.quality_mode,
+            progress_callback=_on_progress,
+        )
+        _update_ingest_job(
+            job_id,
+            phase="analyzing",
+            percent=99.0,
+            message=f"Downloaded {source.width}×{source.height} — detecting top highlights...",
+        )
+        clips = asyncio.run(
+            detect_highlights(
+                source,
+                clip_count=req.clip_count,
+                min_clip_sec=req.min_clip_sec,
+                max_clip_sec=req.max_clip_sec,
+                layout=req.layout,
+            )
+        )
+        settings = get_runtime_settings()
+        state = ProjectState(source=source, clips=clips, ai_mode=str(settings["ai_provider"]))
+        _save_project(state)
+        _update_ingest_job(
+            job_id,
+            status="done",
+            phase="done",
+            percent=100.0,
+            resolution=f"{source.width}×{source.height}",
+            message=f"Ready! {source.width}×{source.height} clipped into {len(clips)} highlights.",
+            project=state.model_dump(),
+        )
+    except Exception as exc:
+        _update_ingest_job(
+            job_id,
+            status="error",
+            phase="error",
+            error=f"Stream ingest failed: {exc}",
+            message=f"Stream ingest failed: {exc}",
+        )
+
+
+@app.post("/api/ingest/url/start")
+def start_ingest_url(req: IngestUrlRequest) -> dict:
+    """Start a turbo >720p URL download in the background and return a job_id for live speed polling."""
+    _prune_ingest_jobs()
+    job_id = uuid.uuid4().hex[:12]
+    engine = "aria2c 16×" if is_aria2_available() else "yt-dlp 16× chunked"
+    with _INGEST_JOBS_LOCK:
+        _INGEST_JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "phase": "resolving",
+            "engine": engine,
+            "percent": 1.0,
+            "speed_bytes_per_sec": 0.0,
+            "speed_mb_s": 0.0,
+            "speed_mbps": 0.0,
+            "downloaded_mb": 0.0,
+            "total_mb": 0.0,
+            "eta_sec": None,
+            "resolution": None,
+            "message": f"Starting turbo download ({engine})...",
+            "error": None,
+            "project": None,
+        }
+    t = threading.Thread(target=_run_ingest_job, args=(job_id, req), daemon=True)
+    t.start()
+    return {"job_id": job_id, "engine": engine}
+
+
+@app.get("/api/ingest/jobs/{job_id}")
+def get_ingest_job(job_id: str) -> dict:
+    """Poll live download speed, progress %, and completion state for a background ingest job."""
+    with _INGEST_JOBS_LOCK:
+        job = _INGEST_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Ingest job not found")
+        return dict(job)
+
+
 @app.post("/api/ingest/url")
 async def ingest_url(req: IngestUrlRequest) -> ProjectState:
-    """Download a live stream snippet or VOD from Twitch/YouTube/Kick via yt-dlp."""
+    """Download a live stream snippet or VOD (>720p preferred) from Twitch/YouTube/Kick via yt-dlp."""
     try:
         source = ingest_from_url(
             url=req.url.strip(),
             streamer_name=req.streamer_name,
             max_duration_sec=req.max_duration_sec,
+            quality_mode=req.quality_mode,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Stream ingest failed: {exc}")
@@ -275,9 +409,59 @@ def update_clip(project_id: str, clip_id: str, payload: ClipUpdateRequest) -> Cl
     if payload.copy_pack is not None:
         clip.copy_pack = payload.copy_pack
 
+    if payload.hook is not None:
+        clip.hook = payload.hook
+        clip.rendered_url = None
+
+    if payload.watermark is not None:
+        clip.watermark = payload.watermark
+        clip.rendered_url = None
+
     clip.compliance = evaluate_compliance(clip, state.source)
     _save_project(state)
     return clip
+
+
+@app.post("/api/projects/{project_id}/clips/{clip_id}/auto-hook")
+def auto_pick_hook(project_id: str, clip_id: str) -> ClipSegment:
+    """Re-scan the clip waveform and snap the 3s front hook to the most engaging peak."""
+    state = _load_project(project_id)
+    clip = _get_clip(state, clip_id)
+    offset, dur = find_best_hook_window(
+        state.source.waveform, state.source.duration, clip.start, clip.end, clip.hook.duration or 3.0
+    )
+    clip.hook.enabled = True
+    clip.hook.start_offset = offset
+    clip.hook.duration = dur
+    if not clip.hook.label:
+        clip.hook.label = clip.copy_pack.hook_text[:52]
+    clip.rendered_url = None
+    _save_project(state)
+    return clip
+
+
+@app.post("/api/projects/{project_id}/apply-hook-all")
+def apply_hook_all(project_id: str, payload: HookConfig) -> ProjectState:
+    """Apply hook toggle/duration/transition settings across all clips in the project."""
+    state = _load_project(project_id)
+    for clip in state.clips:
+        clip.hook.enabled = payload.enabled
+        clip.hook.duration = payload.duration
+        clip.hook.flash_transition = payload.flash_transition
+        clip.rendered_url = None
+    _save_project(state)
+    return state
+
+
+@app.post("/api/projects/{project_id}/apply-watermark-all")
+def apply_watermark_all(project_id: str, payload: WatermarkConfig) -> ProjectState:
+    """Apply bouncing channel watermark settings across all clips in the project."""
+    state = _load_project(project_id)
+    for clip in state.clips:
+        clip.watermark = payload.model_copy(deep=True)
+        clip.rendered_url = None
+    _save_project(state)
+    return state
 
 
 @app.post("/api/projects/{project_id}/clips/{clip_id}/apply-style-prompt")
@@ -296,6 +480,7 @@ async def regenerate_copy(project_id: str, clip_id: str, payload: CopyRegenerate
     state = _load_project(project_id)
     clip = _get_clip(state, clip_id)
     streamer = payload.streamer_name or state.source.streamer_name
+    target_lang = payload.language or state.source.detected_language
     clip.copy_pack = await generate_viral_copy(
         streamer_name=streamer,
         category=clip.category,
@@ -303,6 +488,7 @@ async def regenerate_copy(project_id: str, clip_id: str, payload: CopyRegenerate
         source_title=state.source.title,
         tone=payload.tone,
         custom_angle=payload.custom_angle,
+        language=target_lang,
     )
     clip.compliance = evaluate_compliance(clip, state.source)
     _save_project(state)
@@ -398,9 +584,129 @@ async def publish_clip(project_id: str, clip_id: str, payload: PublishRequest) -
     clip = _get_clip(state, clip_id)
     mp4_path = EXPORTS_DIR / project_id / f"{clip_id}_9x16.mp4"
 
+    # Auto-render with 3s hook & bouncing watermark if not rendered yet
+    if not mp4_path.exists():
+        try:
+            render_res = await asyncio.to_thread(render_vertical_clip, clip, state.source)
+            clip.rendered_url = render_res["rendered_url"]
+            clip.rendered_size_mb = render_res["rendered_size_mb"]
+            clip.last_rendered_at = render_res["last_rendered_at"]
+            _save_project(state)
+        except Exception as exc:
+            return {"status": "error", "message": f"Auto-render failed: {exc}"}
+
     if payload.platform == "youtube":
-        return await publish_to_youtube(mp4_path, clip, privacy=payload.privacy)
-    return await publish_to_instagram(clip, public_video_url=payload.public_video_url)
+        return await publish_to_youtube(
+            mp4_path,
+            clip,
+            privacy=payload.privacy,
+            publish_at=payload.publish_at,
+        )
+    return await publish_to_instagram(
+        clip,
+        public_video_url=payload.public_video_url,
+        mp4_path=mp4_path,
+    )
+
+
+@app.get("/api/accounts/status")
+async def accounts_status() -> dict:
+    return await fetch_connected_accounts()
+
+
+@app.get("/api/oauth/youtube/start")
+def youtube_oauth_start(request: Request) -> RedirectResponse:
+    client_id = os.getenv("YOUTUBE_CLIENT_ID")
+    client_secret = os.getenv("YOUTUBE_CLIENT_SECRET")
+    if not (client_id and client_secret):
+        raise HTTPException(
+            status_code=400,
+            detail="Save YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET in API Settings first.",
+        )
+    redirect_uri = str(request.base_url).rstrip("/") + "/api/oauth/youtube/callback"
+    return RedirectResponse(build_youtube_oauth_url(client_id, redirect_uri))
+
+
+@app.get("/api/oauth/youtube/callback")
+async def youtube_oauth_callback(request: Request, code: Optional[str] = None, error: Optional[str] = None) -> HTMLResponse:
+    if error:
+        return HTMLResponse(
+            f"<h3>YouTube connection cancelled</h3><p>{error}</p><a href='/'>Back to ClipForge</a>",
+            status_code=400,
+        )
+    if not code:
+        return HTMLResponse(
+            "<h3>Missing OAuth code</h3><a href='/'>Back to ClipForge</a>",
+            status_code=400,
+        )
+    client_id = os.getenv("YOUTUBE_CLIENT_ID")
+    client_secret = os.getenv("YOUTUBE_CLIENT_SECRET")
+    if not (client_id and client_secret):
+        return HTMLResponse(
+            "<h3>Missing YouTube Client ID/Secret in .env</h3><a href='/'>Back to ClipForge</a>",
+            status_code=400,
+        )
+    redirect_uri = str(request.base_url).rstrip("/") + "/api/oauth/youtube/callback"
+    try:
+        tokens = await exchange_youtube_oauth_code(client_id, client_secret, code, redirect_uri)
+        refresh = tokens.get("refresh_token")
+        if not refresh:
+            return HTMLResponse(
+                "<h3>Connected, but Google did not return a refresh token.</h3>"
+                "<p>Remove ClipForge access at myaccount.google.com/permissions and try again.</p>"
+                "<a href='/'>Back to ClipForge</a>",
+                status_code=400,
+            )
+        update_env_values({"YOUTUBE_REFRESH_TOKEN": refresh})
+        return HTMLResponse(
+            "<!doctype html><html><body style='font-family:sans-serif;background:#0b0e14;color:#fff;padding:40px;text-align:center'>"
+            "<h2>YouTube Connected!</h2>"
+            "<p>Your refresh token was saved securely to local <code>.env</code>.</p>"
+            "<a href='/' style='color:#fb7185;font-weight:bold'>Return to ClipForge</a>"
+            "<script>setTimeout(()=>{window.opener && window.opener.location.reload();}, 600);</script>"
+            "</body></html>"
+        )
+    except Exception as exc:
+        return HTMLResponse(
+            f"<h3>YouTube OAuth Error</h3><p>{exc}</p><a href='/'>Back to ClipForge</a>",
+            status_code=500,
+        )
+
+
+@app.get("/api/schedule")
+def get_schedule() -> dict:
+    return {"items": [item.model_dump() for item in list_posts()]}
+
+
+@app.post("/api/schedule")
+async def create_schedule(req: ScheduleCreateRequest) -> dict:
+    if not req.clip_ids:
+        raise HTTPException(status_code=400, detail="Select at least one clip to schedule.")
+    if not req.platforms:
+        raise HTTPException(status_code=400, detail="Select YouTube, Instagram, or both.")
+    try:
+        created = await enqueue_posts(req)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"created": [item.model_dump() for item in created], "items": [item.model_dump() for item in list_posts()]}
+
+
+@app.delete("/api/schedule/{post_id}")
+def delete_schedule_item(post_id: str) -> dict:
+    updated = cancel_post(post_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Scheduled job not found.")
+    return {"item": updated.model_dump()}
+
+
+@app.post("/api/schedule/{post_id}/retry")
+async def retry_schedule_item(post_id: str) -> dict:
+    updated = await execute_post(post_id, is_native_schedule=False)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Scheduled job not found.")
+    return {"item": updated.model_dump()}
 
 
 @app.get("/api/projects/{project_id}/export-all")
