@@ -10,6 +10,12 @@ from typing import Optional
 from urllib.parse import urlencode
 import httpx
 
+from .browser_connector import (
+    get_browser_connector_status,
+    is_browser_connected,
+    upload_to_instagram_via_browser,
+    upload_to_youtube_via_browser,
+)
 from .models import ClipSegment
 
 
@@ -177,7 +183,38 @@ async def fetch_connected_accounts() -> dict:
             except Exception as exc:
                 result["instagram"] = {"connected": False, "name": None, "error": str(exc)[:160]}
 
+    browser_status = get_browser_connector_status()
+    if not result["youtube"]["connected"] and browser_status["youtube"]["connected"]:
+        result["youtube"] = {
+            "connected": True,
+            "name": browser_status["youtube"]["name"] or "YouTube Channel",
+            "via": "browser",
+            "error": None,
+        }
+    elif result["youtube"]["connected"]:
+        result["youtube"]["via"] = "api"
+
+    if not result["instagram"]["connected"] and browser_status["instagram"]["connected"]:
+        result["instagram"] = {
+            "connected": True,
+            "name": browser_status["instagram"]["name"] or "Instagram Account",
+            "via": "browser",
+            "error": None,
+        }
+    elif result["instagram"]["connected"]:
+        result["instagram"]["via"] = "api"
+
+    result["playwright_installed"] = browser_status["playwright_installed"]
+    result["browser"] = browser_status
     return result
+
+
+def has_official_youtube_api() -> bool:
+    return bool(
+        os.getenv("YOUTUBE_CLIENT_ID")
+        and os.getenv("YOUTUBE_CLIENT_SECRET")
+        and os.getenv("YOUTUBE_REFRESH_TOKEN")
+    )
 
 
 async def publish_to_youtube(
@@ -186,22 +223,29 @@ async def publish_to_youtube(
     privacy: str = "public",
     publish_at: Optional[str] = None,
 ) -> dict:
-    """Upload a rendered 9:16 Short via YouTube Data API v3 with optional native publishAt scheduling."""
+    """Upload a rendered 9:16 Short via YouTube Data API v3 or connected Browser Plugin."""
     client_id = os.getenv("YOUTUBE_CLIENT_ID")
     client_secret = os.getenv("YOUTUBE_CLIENT_SECRET")
     refresh_token = os.getenv("YOUTUBE_REFRESH_TOKEN")
 
+    if not mp4_path.exists():
+        return {"status": "error", "message": "Render the vertical MP4 first before uploading."}
+
     if not (client_id and client_secret and refresh_token):
+        if is_browser_connected("youtube"):
+            return await upload_to_youtube_via_browser(
+                mp4_path=mp4_path,
+                clip=clip,
+                privacy=privacy,
+                publish_at=publish_at,
+            )
         return {
             "status": "not_configured",
             "message": (
-                "YouTube API credentials not configured. Open API Settings, add Client ID & Secret, "
-                "and click 'Connect YouTube Channel' (or paste Refresh Token)."
+                "YouTube is not connected yet. Open Settings and click 'Connect YouTube' "
+                "to sign in directly (no Client ID or Secret needed)."
             ),
         }
-
-    if not mp4_path.exists():
-        return {"status": "error", "message": "Render the vertical MP4 first before uploading."}
 
     metadata = build_youtube_metadata(clip, privacy=privacy, publish_at=publish_at)
     file_bytes = mp4_path.read_bytes()
@@ -288,11 +332,13 @@ async def publish_to_instagram(
     ig_user_id = os.getenv("INSTAGRAM_USER_ID")
 
     if not (token and ig_user_id):
+        if is_browser_connected("instagram") and mp4_path and mp4_path.exists():
+            return await upload_to_instagram_via_browser(mp4_path=mp4_path, clip=clip)
         return {
             "status": "not_configured",
             "message": (
-                "Instagram Graph API credentials not configured. Open API Settings to add "
-                "INSTAGRAM_ACCESS_TOKEN and INSTAGRAM_USER_ID."
+                "Instagram is not connected yet. Open Settings and click 'Connect Instagram' "
+                "to sign in directly (no Meta token or User ID needed)."
             ),
         }
 
