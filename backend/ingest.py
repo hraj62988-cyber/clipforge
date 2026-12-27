@@ -539,7 +539,8 @@ def ingest_from_url(
         "message": "Extracting audio waveform & detecting highlights...",
     })
     meta = probe_video(final_path)
-    waveform = extract_waveform(final_path, bins=160)
+    wf_bins = min(900, max(160, int(round(meta["duration"] / 2.0))))
+    waveform = extract_waveform(final_path, bins=wf_bins)
     detected_streamer = sanitize_streamer_name(
         streamer_name or info.get("uploader") or info.get("channel") or info.get("creator"),
         "Featured Streamer",
@@ -608,7 +609,8 @@ def ingest_from_upload(
         saved_path.unlink(missing_ok=True)
 
     meta = probe_video(final_path)
-    waveform = extract_waveform(final_path, bins=160)
+    wf_bins = min(900, max(160, int(round(meta["duration"] / 2.0))))
+    waveform = extract_waveform(final_path, bins=wf_bins)
     clean_title = (title or Path(original_filename).stem.replace("_", " ").replace("-", " ")).strip()
     from .copywriter import detect_language
     detected_lang = detect_language(clean_title)
