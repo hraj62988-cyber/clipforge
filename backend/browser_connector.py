@@ -290,6 +290,95 @@ def start_browser_connect(platform: Platform) -> dict:
     return {"started": True, "status": get_browser_connector_status()}
 
 
+def _format_yt_schedule_local(publish_at: str) -> tuple[str, str, str]:
+    """Convert UTC ISO timestamp to local (date_str, time_str, display_label) rounded to 15-min slot."""
+    from datetime import timedelta
+
+    s = publish_at.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    local_dt = dt.astimezone()
+
+    # YouTube Studio requires 15-minute increments in the future
+    rem = local_dt.minute % 15
+    if rem != 0 or local_dt.second > 0:
+        local_dt = local_dt.replace(second=0, microsecond=0) + timedelta(minutes=(15 - rem))
+    else:
+        local_dt = local_dt.replace(second=0, microsecond=0)
+
+    min_future = datetime.now().astimezone() + timedelta(minutes=15)
+    if local_dt < min_future:
+        r2 = min_future.minute % 15
+        local_dt = min_future.replace(second=0, microsecond=0) + timedelta(minutes=(15 - r2) if r2 else 0)
+
+    date_str = local_dt.strftime("%b %d, %Y")  # e.g. Dec 28, 2026
+    hour_12 = local_dt.hour % 12 or 12
+    ampm = "AM" if local_dt.hour < 12 else "PM"
+    time_str = f"{hour_12}:{local_dt.minute:02d} {ampm}"  # e.g. 9:30 AM
+    label = f"{date_str} at {time_str}"
+    return date_str, time_str, label
+
+
+def _apply_youtube_studio_schedule(page, publish_at: str) -> str:
+    """Open YouTube Studio's native Schedule picker and set date + time so YouTube publishes offline."""
+    date_str, time_str, label = _format_yt_schedule_local(publish_at)
+
+    # Expand the "Schedule" section on the Visibility step
+    sched_radio = page.locator(
+        "#schedule-radio-button, tp-yt-paper-radio-button[name='SCHEDULE'], #second-container-expand-button"
+    ).first
+    sched_radio.wait_for(state="visible", timeout=15000)
+    sched_radio.click()
+    page.wait_for_timeout(800)
+
+    # Fill date picker (YouTube Studio displays a button/text field like "Dec 28, 2026")
+    date_trigger = page.locator("#datepicker-trigger, ytcp-date-picker #datepicker-trigger").first
+    if date_trigger.is_visible(timeout=8000):
+        date_trigger.click()
+        page.wait_for_timeout(500)
+        date_input = page.locator("tp-yt-paper-dialog input, ytcp-date-picker input, iron-input input").first
+        date_input.wait_for(state="visible", timeout=8000)
+        date_input.click()
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Meta+A")
+        page.keyboard.type(date_str)
+        page.keyboard.press("Enter")
+        page.wait_for_timeout(600)
+
+    # Fill time picker (accepts "9:30 AM" / "21:30")
+    time_input = page.locator("#time-of-day-container input, ytcp-form-input-container#time-of-day-container input").first
+    if time_input.is_visible(timeout=8000):
+        time_input.click()
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Meta+A")
+        page.keyboard.type(time_str)
+        page.keyboard.press("Enter")
+        page.wait_for_timeout(600)
+
+    return label
+
+
+def _wait_for_youtube_upload_complete(page, timeout_sec: int = 300) -> None:
+    """Wait until YouTube Studio finishes transferring the video bytes before clicking Schedule/Done."""
+    elapsed = 0
+    while elapsed < timeout_sec:
+        try:
+            prog = page.locator("span.progress-label.ytcp-video-upload-progress").first
+            if prog.is_visible(timeout=1500):
+                txt = (prog.inner_text() or "").lower()
+                if "uploading" not in txt:
+                    return
+            else:
+                return
+        except Exception:
+            return
+        page.wait_for_timeout(2000)
+        elapsed += 2
+
+
 def _upload_youtube_sync(
     mp4_path: Path,
     clip: ClipSegment,
@@ -369,13 +458,18 @@ def _upload_youtube_sync(
                     next_btn.click()
                     page.wait_for_timeout(1000)
 
-            # Visibility selection (PRIVATE / UNLISTED / PUBLIC)
-            vis_map = {"private": "PRIVATE", "unlisted": "UNLISTED", "public": "PUBLIC"}
-            radio_name = vis_map.get(privacy, "PUBLIC")
-            vis_radio = page.locator(f"tp-yt-paper-radio-button[name='{radio_name}']").first
-            if vis_radio.is_visible(timeout=8000):
-                vis_radio.click()
-                page.wait_for_timeout(600)
+            # Visibility selection: native YouTube Studio Schedule (works even if laptop is off!)
+            # vs immediate Private / Unlisted / Public
+            scheduled_label: Optional[str] = None
+            if publish_at:
+                scheduled_label = _apply_youtube_studio_schedule(page, publish_at)
+            else:
+                vis_map = {"private": "PRIVATE", "unlisted": "UNLISTED", "public": "PUBLIC"}
+                radio_name = vis_map.get(privacy, "PUBLIC")
+                vis_radio = page.locator(f"tp-yt-paper-radio-button[name='{radio_name}']").first
+                if vis_radio.is_visible(timeout=8000):
+                    vis_radio.click()
+                    page.wait_for_timeout(600)
 
             # Capture Short URL if shown in the dialog
             result_url = None
@@ -386,20 +480,26 @@ def _upload_youtube_sync(
             except Exception:
                 pass
 
-            # Wait briefly for initial upload progress before clicking Publish/Done
-            page.wait_for_timeout(3000)
+            # Wait for video bytes to finish uploading so shutting off the laptop won't cancel it
+            _wait_for_youtube_upload_complete(page, timeout_sec=300)
+
             done_btn = page.locator("#done-button").first
             done_btn.wait_for(state="visible", timeout=20000)
             done_btn.click()
-            page.wait_for_timeout(6000)
+            page.wait_for_timeout(5000)
 
             return {
                 "status": "published",
                 "platform": "youtube",
                 "video_id": "",
                 "url": result_url,
+                "scheduled_at": publish_at if scheduled_label else None,
                 "via": "browser",
-                "message": "Published directly to YouTube Shorts via your connected account!",
+                "message": (
+                    f"Scheduled natively on YouTube for {scheduled_label} — safe to turn off your laptop!"
+                    if scheduled_label
+                    else "Published directly to YouTube Shorts via your connected account!"
+                ),
             }
         except Exception as exc:
             return {
