@@ -10,17 +10,27 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 UPLOADS_DIR = DATA_DIR / "uploads"
+VIDEOS_DIR = DATA_DIR / "videos"
 PROJECTS_DIR = DATA_DIR / "projects"
 EXPORTS_DIR = DATA_DIR / "exports"
 STATIC_DIR = BASE_DIR / "static"
 SCHEDULE_QUEUE_PATH = DATA_DIR / "schedule_queue.json"
+PROJECTS_INDEX_PATH = DATA_DIR / "projects_index.json"
 
 ENV_PATH = BASE_DIR / ".env"
 if ENV_PATH.exists():
     load_dotenv(ENV_PATH)
 
-for directory in (DATA_DIR, UPLOADS_DIR, PROJECTS_DIR, EXPORTS_DIR, STATIC_DIR):
+for directory in (DATA_DIR, UPLOADS_DIR, VIDEOS_DIR, PROJECTS_DIR, EXPORTS_DIR, STATIC_DIR):
     directory.mkdir(parents=True, exist_ok=True)
+
+
+def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """Write text atomically via a temp file so shutting down mid-write never corrupts JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(content, encoding=encoding)
+    tmp_path.replace(path)
 
 
 def get_runtime_settings() -> dict[str, object]:

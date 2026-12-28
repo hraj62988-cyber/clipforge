@@ -22,7 +22,22 @@ from fastapi.staticfiles import StaticFiles
 from .analyzer import detect_highlights, find_best_hook_window
 from .captions import build_words_from_transcript, generate_ass, generate_srt, list_presets, parse_style_prompt
 from .compliance import auto_fix_clip_compliance, evaluate_compliance
-from .config import EXPORTS_DIR, PROJECTS_DIR, STATIC_DIR, UPLOADS_DIR, get_runtime_settings, update_env_values
+from .config import (
+    EXPORTS_DIR,
+    PROJECTS_DIR,
+    PROJECTS_INDEX_PATH,
+    STATIC_DIR,
+    UPLOADS_DIR,
+    VIDEOS_DIR,
+    get_runtime_settings,
+    update_env_values,
+)
+from .storage import (
+    delete_project_files,
+    list_all_projects,
+    recover_orphaned_projects,
+    save_project_atomic,
+)
 from .copywriter import generate_viral_copy
 from .ingest import generate_demo_stream, ingest_from_upload, ingest_from_url, is_aria2_available
 from .models import (
@@ -73,9 +88,7 @@ def _project_json_path(project_id: str) -> Path:
 
 
 def _save_project(state: ProjectState) -> None:
-    p = _project_json_path(state.source.project_id)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+    save_project_atomic(state)
 
 
 def _load_project(project_id: str) -> ProjectState:
@@ -122,33 +135,25 @@ def _safe_project_id(project_id: str) -> str:
 
 @app.get("/api/projects")
 def list_projects() -> dict:
-    items = []
-    for p in sorted(PROJECTS_DIR.glob("*/project.json"), key=lambda x: x.stat().st_mtime, reverse=True):
-        try:
-            st = ProjectState.model_validate_json(p.read_text(encoding="utf-8"))
-            top_virality = max((c.virality_score for c in st.clips), default=0)
-            rendered_count = sum(1 for c in st.clips if c.rendered_url)
-            has_source = (p.parent / st.source.filename).exists()
-            items.append(
-                {
-                    "project_id": st.source.project_id,
-                    "title": st.source.title,
-                    "streamer_name": st.source.streamer_name,
-                    "platform": st.source.platform,
-                    "source_type": st.source.source_type,
-                    "source_url": st.source.source_url,
-                    "duration": st.source.duration,
-                    "clip_count": len(st.clips),
-                    "rendered_count": rendered_count,
-                    "top_virality": top_virality,
-                    "has_source": has_source,
-                    "created_at": st.source.created_at,
-                    "updated_at": datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat(),
-                }
-            )
-        except Exception:
-            continue
-    return {"projects": items}
+    items = list_all_projects(auto_recover=True)
+    return {
+        "projects": items,
+        "storage_dir": str(PROJECTS_DIR),
+        "videos_dir": str(VIDEOS_DIR),
+        "index_file": str(PROJECTS_INDEX_PATH),
+    }
+
+
+@app.post("/api/projects/recover")
+def recover_projects() -> dict:
+    recovered = recover_orphaned_projects()
+    items = list_all_projects(auto_recover=False)
+    return {
+        "recovered": recovered,
+        "projects": items,
+        "videos_dir": str(VIDEOS_DIR),
+        "index_file": str(PROJECTS_INDEX_PATH),
+    }
 
 
 @app.get("/api/projects/{project_id}")
@@ -159,14 +164,8 @@ def get_project(project_id: str) -> ProjectState:
 @app.delete("/api/projects/{project_id}")
 def delete_project(project_id: str) -> dict:
     pid = _safe_project_id(project_id)
-    proj_dir = PROJECTS_DIR / pid
-    exp_dir = EXPORTS_DIR / pid
-    if not proj_dir.exists() and not exp_dir.exists():
+    if not delete_project_files(pid):
         raise HTTPException(status_code=404, detail="Project not found")
-    if proj_dir.exists():
-        shutil.rmtree(proj_dir, ignore_errors=True)
-    if exp_dir.exists():
-        shutil.rmtree(exp_dir, ignore_errors=True)
     return {"ok": True, "project_id": pid}
 
 
@@ -221,6 +220,10 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
             quality_mode=req.quality_mode,
             progress_callback=_on_progress,
         )
+        # Immediately persist downloaded video so it is never lost if analysis is interrupted
+        settings = get_runtime_settings()
+        _save_project(ProjectState(source=source, clips=[], ai_mode=str(settings["ai_provider"])))
+
         _update_ingest_job(
             job_id,
             phase="analyzing",
@@ -236,7 +239,6 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
                 layout=req.layout,
             )
         )
-        settings = get_runtime_settings()
         state = ProjectState(source=source, clips=clips, ai_mode=str(settings["ai_provider"]))
         _save_project(state)
         _update_ingest_job(
