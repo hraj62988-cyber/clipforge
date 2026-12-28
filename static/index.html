@@ -677,10 +677,14 @@
         <button class="btn-icon" id="close-projects" type="button" aria-label="Close modal">✕</button>
       </div>
       <div class="modal-body">
-        <div class="row-between" style="margin-bottom:12px;">
-          <span class="muted-xs">Your projects stay saved locally across shutdowns and restarts.</span>
-          <button class="btn btn-xs btn-accent" id="btn-projects-new" type="button">+ New Project</button>
+        <div class="row-between" style="margin-bottom:8px;">
+          <span class="muted-xs">All downloaded videos &amp; projects are saved in <code>data/videos/</code> &amp; <code>data/projects_index.json</code>.</span>
+          <div class="row-gap">
+            <button class="btn btn-xs btn-primary-subtle" id="btn-projects-recover" type="button">Recover Videos</button>
+            <button class="btn btn-xs btn-accent" id="btn-projects-new" type="button">+ New Project</button>
+          </div>
         </div>
+        <div class="muted-xs" id="projects-storage-note" style="margin-bottom:10px;opacity:0.8;"></div>
         <div class="projects-modal-list" id="projects-modal-list"></div>
       </div>
     </div>

@@ -176,7 +176,11 @@
     state.activeClipId = project.clips[0]?.id || null;
     state.selectedClipIds.clear();
     try {
-      localStorage.setItem(LAST_PROJECT_KEY, project.source.project_id);
+      const pid = project.source.project_id;
+      const hasRealProjects = (state.projects || []).some((p) => p.source_type !== "demo");
+      if (project.source.source_type !== "demo" || !hasRealProjects) {
+        localStorage.setItem(LAST_PROJECT_KEY, pid);
+      }
     } catch (_) {}
 
     $("source-title").textContent = project.source.title;
@@ -212,6 +216,10 @@
     try {
       const resp = await api("/api/projects");
       state.projects = resp.projects || [];
+      const noteEl = $("projects-storage-note");
+      if (noteEl && resp.videos_dir) {
+        noteEl.textContent = `Saved folder: ${resp.videos_dir}`;
+      }
       renderProjectsSection();
       renderProjectsModal();
     } catch (_) {}
@@ -1195,6 +1203,26 @@
     $("btn-open-projects")?.addEventListener("click", openProjectsModal);
     $("btn-manage-projects")?.addEventListener("click", openProjectsModal);
     $("close-projects")?.addEventListener("click", () => $("modal-projects")?.classList.add("hidden"));
+    $("btn-projects-recover")?.addEventListener("click", async () => {
+      const btn = $("btn-projects-recover");
+      if (btn) btn.disabled = true;
+      try {
+        const resp = await api("/api/projects/recover", { method: "POST" });
+        state.projects = resp.projects || [];
+        renderProjectsSection();
+        renderProjectsModal();
+        toast(
+          resp.recovered > 0
+            ? `Recovered ${resp.recovered} saved video(s)!`
+            : `All ${state.projects.length} saved project(s) are already loaded.`,
+          "ok"
+        );
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
     $("btn-projects-new")?.addEventListener("click", () => {
       $("modal-projects")?.classList.add("hidden");
       $("modal-ingest")?.classList.remove("hidden");
