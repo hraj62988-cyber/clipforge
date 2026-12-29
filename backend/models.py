@@ -163,6 +163,11 @@ class CopyRegenerateRequest(BaseModel):
     language: Optional[str] = None  # "auto" or ISO/name like "en", "hi", "hinglish", "es"
 
 
+class TranscribeRequest(BaseModel):
+    model_size: Optional[str] = None  # "tiny", "base", "small", "medium"
+    language: Optional[str] = None  # "auto" or ISO code like "en", "hi", "es"
+
+
 class ClipUpdateRequest(BaseModel):
     start: Optional[float] = None
     end: Optional[float] = None

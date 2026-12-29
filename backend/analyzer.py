@@ -206,15 +206,39 @@ async def detect_highlights(
 
         if source.source_type == "demo" and idx < len(DEMO_TRANSCRIPTS):
             title, category, reason, transcript = DEMO_TRANSCRIPTS[idx]
+            words = build_words_from_transcript(transcript, dur)
         else:
             title, category, reason = GENERIC_HIGHLIGHT_SCRIPTS[idx % len(GENERIC_HIGHLIGHT_SCRIPTS)]
             title = f"{title} #{idx + 1}"
-            transcript = (
-                f"Edit this transcript line with what {source.streamer_name} said here! "
-                "Peak energy detected — paste or refine exact captions to sync viral subtitles."
-            )
+            transcript = ""
+            words = []
+            if source.has_audio:
+                try:
+                    from .config import PROJECTS_DIR
+                    from .transcriber import is_whisper_installed, transcribe_audio_slice
 
-        words = build_words_from_transcript(transcript, dur)
+                    if is_whisper_installed():
+                        src_path = PROJECTS_DIR / source.project_id / source.filename
+                        tr_text, tr_words, tr_lang, _ = transcribe_audio_slice(
+                            source_path=src_path,
+                            start=s,
+                            duration=dur,
+                        )
+                        if tr_text and tr_words:
+                            transcript = tr_text
+                            words = tr_words
+                            if source.detected_language in ("", "auto", "en") and tr_lang:
+                                source.detected_language = tr_lang
+                except Exception:
+                    transcript = ""
+                    words = []
+
+            if not transcript:
+                transcript = (
+                    f"No auto-captions yet — click 'Auto-Caption (Whisper)' in the Captions tab "
+                    f"to listen to {source.streamer_name}'s audio automatically, or paste text here."
+                )
+                words = build_words_from_transcript(transcript, dur)
         copy_pack = generate_local_copy(
             streamer_name=source.streamer_name,
             category=category,

@@ -384,15 +384,77 @@ def apply_casing(text: str, casing: str) -> str:
     return text
 
 
-def group_words_into_chunks(words: list[WordToken], words_per_line: int) -> list[list[WordToken]]:
+def normalize_word_timings(
+    words: list[WordToken],
+    max_duration: Optional[float] = None,
+) -> list[WordToken]:
+    """Return sorted, strictly non-overlapping word timestamps in millisecond precision."""
+    cleaned: list[WordToken] = []
+    for tok in words:
+        w = (tok.word or "").strip()
+        if not w:
+            continue
+        s = max(0.0, float(tok.start))
+        e = max(s, float(tok.end))
+        cleaned.append(WordToken(word=w, start=s, end=e))
+
+    if not cleaned:
+        return []
+
+    cleaned.sort(key=lambda t: (t.start, t.end))
+    limit_ms = int(round(max_duration * 1000)) if max_duration is not None and max_duration > 0 else None
+
+    result: list[WordToken] = []
+    prev_end_ms = 0
+
+    for idx, tok in enumerate(cleaned):
+        start_ms = max(prev_end_ms, int(round(tok.start * 1000)))
+        end_ms = max(start_ms + 40, int(round(tok.end * 1000)))
+
+        # If the next token starts before our stretched minimum end, cap to next start
+        if idx + 1 < len(cleaned):
+            next_raw_start_ms = int(round(cleaned[idx + 1].start * 1000))
+            if next_raw_start_ms > start_ms and end_ms > next_raw_start_ms:
+                end_ms = next_raw_start_ms
+
+        if limit_ms is not None:
+            if start_ms >= limit_ms:
+                break
+            end_ms = min(end_ms, limit_ms)
+
+        if end_ms <= start_ms:
+            continue
+
+        result.append(WordToken(word=tok.word, start=round(start_ms / 1000.0, 3), end=round(end_ms / 1000.0, 3)))
+        prev_end_ms = end_ms
+
+    return result
+
+
+def group_words_into_chunks(
+    words: list[WordToken],
+    words_per_line: int,
+    max_chars: Optional[int] = None,
+    max_gap_sec: float = 0.75,
+) -> list[list[WordToken]]:
     if not words:
         return []
     chunks: list[list[WordToken]] = []
     current: list[WordToken] = []
+    wpl = max(1, int(words_per_line))
+
     for tok in words:
+        if current:
+            gap = tok.start - current[-1].end
+            cur_len = sum(len(w.word) for w in current) + len(current)
+            exceeds_chars = max_chars is not None and (cur_len + len(tok.word) > max_chars)
+            if gap > max_gap_sec or exceeds_chars:
+                chunks.append(current)
+                current = []
+
         current.append(tok)
         ends_sentence = tok.word.endswith(("!", "?", "."))
-        if len(current) >= words_per_line or (ends_sentence and len(current) >= 2):
+        if len(current) >= wpl or (ends_sentence and len(current) >= 2):
             chunks.append(current)
             current = []
     if current:
@@ -409,29 +471,34 @@ def _hex_to_ass_color(hex_color: str, alpha: int = 0) -> str:
     return f"&H{alpha:02X}{b}{g}{r}".upper()
 
 
+def _format_ass_time_cs(total_cs: int) -> str:
+    cs_clamped = max(0, int(total_cs))
+    hours = cs_clamped // 360000
+    rem = cs_clamped % 360000
+    minutes = rem // 6000
+    rem %= 6000
+    secs = rem // 100
+    cs = rem % 100
+    return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
+
+
 def _format_ass_time(seconds: float) -> str:
-    sec = max(0.0, seconds)
-    hours = int(sec // 3600)
-    minutes = int((sec % 3600) // 60)
-    secs = sec % 60
-    cs = int(round((secs - int(secs)) * 100))
-    whole_sec = int(secs)
-    if cs >= 100:
-        cs = 0
-        whole_sec += 1
-    return f"{hours}:{minutes:02d}:{whole_sec:02d}.{cs:02d}"
+    return _format_ass_time_cs(int(round(max(0.0, seconds) * 100)))
+
+
+def _format_srt_time_ms(total_ms: int) -> str:
+    ms_clamped = max(0, int(total_ms))
+    hours = ms_clamped // 3600000
+    rem = ms_clamped % 3600000
+    minutes = rem // 60000
+    rem %= 60000
+    secs = rem // 1000
+    ms = rem % 1000
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
 
 
 def _format_srt_time(seconds: float) -> str:
-    sec = max(0.0, seconds)
-    hours = int(sec // 3600)
-    minutes = int((sec % 3600) // 60)
-    secs = int(sec % 60)
-    ms = int(round((sec - int(sec)) * 1000))
-    if ms >= 1000:
-        ms = 0
-        secs += 1
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+    return _format_srt_time_ms(int(round(max(0.0, seconds) * 1000)))
 
 
 def _map_font_for_ffmpeg(font_family: str) -> str:
@@ -457,8 +524,29 @@ def _map_font_for_ffmpeg(font_family: str) -> str:
     return mapping.get(font_family, "DejaVu Sans")
 
 
+def _clamp_non_overlapping_events(raw_events: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """Enforce strict non-overlapping integer intervals (start_cs < end_cs <= next_start_cs)."""
+    if not raw_events:
+        return []
+    ordered = sorted(raw_events, key=lambda item: (item[0], item[1]))
+    safe: list[tuple[int, int, str]] = []
+    for i, (s, e, text) in enumerate(ordered):
+        s_clamped = max(0, s)
+        if safe and s_clamped < safe[-1][1]:
+            s_clamped = safe[-1][1]
+        e_clamped = e
+        if i + 1 < len(ordered):
+            next_s = max(0, ordered[i + 1][0])
+            if e_clamped > next_s:
+                e_clamped = next_s
+        if e_clamped <= s_clamped:
+            continue
+        safe.append((s_clamped, e_clamped, text))
+    return safe
+
+
 def generate_ass(words: list[WordToken], style: SubtitleStyle, play_res_x: int = 1080, play_res_y: int = 1920) -> str:
-    """Generate a styled Advanced SubStation Alpha (.ass) subtitle file for FFmpeg burn-in."""
+    """Generate a styled, strictly non-overlapping ASS subtitle file for FFmpeg burn-in."""
     primary = _hex_to_ass_color(style.primary_color, 0)
     accent = _hex_to_ass_color(style.accent_color, 0)
     outline = _hex_to_ass_color(style.outline_color, 0)
@@ -493,26 +581,45 @@ Style: Viral,{font_name},{ass_font_size},{primary},{accent},{outline},{back},-1,
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    chunks = group_words_into_chunks(words, style.words_per_line)
-    events: list[str] = []
+    norm_words = normalize_word_timings(words)
+    # Adapt max characters per line to font size so captions fit cleanly inside safe margins
+    max_chars = max(14, min(30, int(round(24 * (76.0 / max(44, style.font_size))))))
+    chunks = group_words_into_chunks(norm_words, style.words_per_line, max_chars=max_chars)
+    raw_events: list[tuple[int, int, str]] = []
+    pos_tag = f"{{\\an5\\pos({int(play_res_x * 0.48)},{y_px})}}"
 
-    for chunk in chunks:
+    for chunk_idx, chunk in enumerate(chunks):
         if not chunk:
             continue
+        next_chunk_start_cs = (
+            int(round(chunks[chunk_idx + 1][0].start * 100))
+            if chunk_idx + 1 < len(chunks)
+            else None
+        )
+
         if style.animation == "static":
             text = " ".join(apply_casing(tok.word, style.casing) for tok in chunk)
             text = text.replace("{", "").replace("}", "")
-            start_t = _format_ass_time(chunk[0].start)
-            end_t = _format_ass_time(max(chunk[-1].end, chunk[0].start + 0.25))
-            pos_tag = f"{{\\an5\\pos({int(play_res_x * 0.48)},{y_px})}}"
-            events.append(f"Dialogue: 0,{start_t},{end_t},Viral,,0,0,0,,{pos_tag}{text}")
+            start_cs = int(round(chunk[0].start * 100))
+            end_cs = int(round(max(chunk[-1].end, chunk[0].start + 0.25) * 100))
+            if next_chunk_start_cs is not None:
+                end_cs = min(end_cs, next_chunk_start_cs)
+            if end_cs > start_cs:
+                raw_events.append((start_cs, end_cs, f"{pos_tag}{text}"))
             continue
 
         # Emit word-by-word active highlight events for crisp viral animation
         for idx, active_tok in enumerate(chunk):
-            ev_start = active_tok.start
-            ev_end = chunk[idx + 1].start if idx + 1 < len(chunk) else active_tok.end
-            ev_end = max(ev_end, ev_start + 0.08)
+            ev_start_cs = int(round(active_tok.start * 100))
+            if idx + 1 < len(chunk):
+                ev_end_cs = int(round(chunk[idx + 1].start * 100))
+            else:
+                ev_end_cs = int(round(max(active_tok.end, active_tok.start + 0.08) * 100))
+                if next_chunk_start_cs is not None:
+                    ev_end_cs = min(ev_end_cs, next_chunk_start_cs)
+
+            if ev_end_cs <= ev_start_cs:
+                continue
 
             parts: list[str] = []
             for j, tok in enumerate(chunk):
@@ -531,27 +638,44 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 else:
                     parts.append(clean)
 
-            anim_prefix = f"{{\\an5\\pos({int(play_res_x * 0.48)},{y_px})}}"
+            anim_prefix = pos_tag
             if style.animation == "fade" and idx == 0:
                 anim_prefix += "{\\fad(120,0)}"
             line = anim_prefix + " ".join(parts)
-            events.append(
-                f"Dialogue: 0,{_format_ass_time(ev_start)},{_format_ass_time(ev_end)},Viral,,0,0,0,,{line}"
-            )
+            raw_events.append((ev_start_cs, ev_end_cs, line))
 
+    safe_events = _clamp_non_overlapping_events(raw_events)
+    events = [
+        f"Dialogue: 0,{_format_ass_time_cs(s)},{_format_ass_time_cs(e)},Viral,,0,0,0,,{txt}"
+        for s, e, txt in safe_events
+    ]
     return header + "\n".join(events) + "\n"
 
 
 def generate_srt(words: list[WordToken], style: SubtitleStyle) -> str:
-    """Generate clean SRT subtitles matching the chunking & casing rules."""
-    chunks = group_words_into_chunks(words, max(style.words_per_line, 3))
-    lines: list[str] = []
-    for i, chunk in enumerate(chunks, start=1):
-        start_t = _format_srt_time(chunk[0].start)
-        end_t = _format_srt_time(max(chunk[-1].end, chunk[0].start + 0.3))
+    """Generate clean, strictly non-overlapping SRT subtitles matching chunking & casing rules."""
+    norm_words = normalize_word_timings(words)
+    chunks = group_words_into_chunks(norm_words, max(style.words_per_line, 3))
+    cues: list[tuple[int, int, str]] = []
+    for i, chunk in enumerate(chunks):
+        start_ms = int(round(chunk[0].start * 1000))
+        end_ms = int(round(max(chunk[-1].end, chunk[0].start + 0.3) * 1000))
+        if i + 1 < len(chunks):
+            next_start_ms = int(round(chunks[i + 1][0].start * 1000))
+            end_ms = min(end_ms, next_start_ms)
+        if cues and start_ms < cues[-1][1]:
+            start_ms = cues[-1][1]
+        if end_ms <= start_ms:
+            continue
         text = " ".join(apply_casing(t.word, style.casing) for t in chunk)
-        lines.append(f"{i}\n{start_t} --> {end_t}\n{text}\n")
+        cues.append((start_ms, end_ms, text))
+
+    lines: list[str] = [
+        f"{idx}\n{_format_srt_time_ms(s)} --> {_format_srt_time_ms(e)}\n{txt}\n"
+        for idx, (s, e, txt) in enumerate(cues, start=1)
+    ]
     return "\n".join(lines)
+
 
 
 def build_words_from_transcript(transcript: str, duration: float) -> list[WordToken]:

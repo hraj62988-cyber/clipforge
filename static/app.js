@@ -790,14 +790,20 @@
 
     let activeChunk = chunks[0];
     let activeIdx = 0;
-    for (const chunk of chunks) {
-      if (rel >= chunk[0].start && rel <= chunk[chunk.length - 1].end + 0.15) {
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      const nextStart = i + 1 < chunks.length ? chunks[i + 1][0].start : Infinity;
+      const chunkEnd = Math.min(chunk[chunk.length - 1].end + 0.15, nextStart);
+      if (rel >= chunk[0].start && rel < chunkEnd) {
         activeChunk = chunk;
-        const found = chunk.findIndex((w) => rel >= w.start && rel <= w.end + 0.08);
+        const found = chunk.findIndex((w, wi) => {
+          const wEnd = wi + 1 < chunk.length ? chunk[wi + 1].start : chunkEnd;
+          return rel >= w.start && rel < wEnd;
+        });
         activeIdx = found >= 0 ? found : chunk.length - 1;
         break;
       }
-      if (rel > chunk[chunk.length - 1].end) {
+      if (rel >= chunkEnd) {
         activeChunk = chunk;
         activeIdx = chunk.length - 1;
       }
@@ -960,6 +966,154 @@
     }
   }
 
+  /* ── Free Local Whisper Auto-Captions ─────────────────────── */
+  async function refreshWhisperStatus() {
+    const badge = $("whisper-status-badge");
+    const installBtn = $("btn-install-whisper");
+    const clipBtn = $("btn-whisper-clip");
+    const allBtn = $("btn-whisper-all");
+    const textEl = $("whisper-status-text");
+    const modelSel = $("whisper-model");
+    if (!badge) return;
+
+    try {
+      const st = await api("/api/captions/whisper/status");
+      state.whisper = st;
+      if (modelSel && st.default_model) modelSel.value = st.default_model;
+
+      if (st.installed) {
+        badge.textContent = "Ready · Free";
+        badge.style.background = "rgba(34, 197, 94, 0.18)";
+        badge.style.color = "#4ade80";
+        if (installBtn) installBtn.style.display = "none";
+        if (clipBtn) clipBtn.disabled = false;
+        if (allBtn) allBtn.disabled = false;
+        if (textEl) {
+          textEl.textContent = "Local faster-whisper is installed. Click below to listen to audio and generate accurate, non-overlapping captions.";
+        }
+      } else {
+        badge.textContent = st.installing ? "Installing…" : "Not Installed";
+        badge.style.background = "rgba(250, 204, 21, 0.15)";
+        badge.style.color = "#facc15";
+        if (installBtn) {
+          installBtn.style.display = "";
+          installBtn.disabled = !!st.installing;
+          installBtn.textContent = st.installing ? "Installing faster-whisper…" : "Install Free Whisper";
+        }
+        if (clipBtn) clipBtn.disabled = true;
+        if (allBtn) allBtn.disabled = true;
+      }
+    } catch (_) {
+      badge.textContent = "Offline";
+    }
+  }
+
+  async function installWhisper() {
+    const installBtn = $("btn-install-whisper");
+    const statusEl = $("whisper-run-status");
+    if (installBtn) {
+      installBtn.disabled = true;
+      installBtn.textContent = "Installing faster-whisper… (may take ~1 min)";
+    }
+    if (statusEl) statusEl.textContent = "Downloading free local Whisper package via pip…";
+    try {
+      const res = await api("/api/captions/whisper/install", { method: "POST" });
+      if (res.ok) {
+        toast("Whisper installed! Auto-captions are ready.", "ok");
+        if (statusEl) statusEl.textContent = res.message || "Whisper installed successfully!";
+      } else {
+        toast(res.message || "Whisper install failed");
+        if (statusEl) statusEl.textContent = res.message || "Install failed.";
+      }
+    } catch (err) {
+      toast(`Install failed: ${err.message}`);
+      if (statusEl) statusEl.textContent = `Install error: ${err.message}`;
+    } finally {
+      await refreshWhisperStatus();
+    }
+  }
+
+  async function transcribeActiveClip() {
+    const clip = activeClip();
+    if (!clip || !state.project) return;
+    const statusEl = $("whisper-run-status");
+    const clipBtn = $("btn-whisper-clip");
+    const allBtn = $("btn-whisper-all");
+    const model_size = $("whisper-model")?.value || "base";
+    const language = $("whisper-lang")?.value || "auto";
+
+    if (clipBtn) clipBtn.disabled = true;
+    if (allBtn) allBtn.disabled = true;
+    if (statusEl) {
+      statusEl.textContent = `Listening to clip audio with Whisper (${model_size})… first run downloads the model.`;
+    }
+    try {
+      const res = await api(
+        `/api/projects/${state.project.source.project_id}/clips/${clip.id}/transcribe`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model_size, language }),
+        }
+      );
+      replaceClipInState(res.clip);
+      $("transcript-editor").value = res.clip.transcript || "";
+      state.lastChunkKey = "";
+      const m = res.meta || {};
+      if (statusEl) {
+        statusEl.textContent = `Done! ${m.word_count || 0} words · lang: ${m.detected_language || "auto"} · ${m.elapsed_sec || 0}s (non-overlapping)`;
+      }
+      toast(`Auto-captioned ${m.word_count || 0} words!`, "ok");
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Error: ${err.message}`;
+      toast(`Auto-caption failed: ${err.message}`);
+    } finally {
+      if (clipBtn) clipBtn.disabled = false;
+      if (allBtn) allBtn.disabled = false;
+    }
+  }
+
+  async function transcribeAllClips() {
+    if (!state.project || !state.project.clips?.length) return;
+    const statusEl = $("whisper-run-status");
+    const clipBtn = $("btn-whisper-clip");
+    const allBtn = $("btn-whisper-all");
+    const model_size = $("whisper-model")?.value || "base";
+    const language = $("whisper-lang")?.value || "auto";
+
+    if (clipBtn) clipBtn.disabled = true;
+    if (allBtn) allBtn.disabled = true;
+    if (statusEl) {
+      statusEl.textContent = `Auto-captioning all ${state.project.clips.length} clips with Whisper (${model_size})…`;
+    }
+    try {
+      const res = await api(
+        `/api/projects/${state.project.source.project_id}/transcribe-all`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model_size, language }),
+        }
+      );
+      state.project = res.project;
+      const cur = activeClip();
+      if (cur) $("transcript-editor").value = cur.transcript || "";
+      state.lastChunkKey = "";
+      renderClipsList();
+      if (statusEl) {
+        const errNote = res.errors?.length ? ` (${res.errors.length} failed)` : "";
+        statusEl.textContent = `Captioned ${res.transcribed_count}/${res.total_clips} clips${errNote} — zero overlaps!`;
+      }
+      toast(`Captioned ${res.transcribed_count} clips!`, "ok");
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Error: ${err.message}`;
+      toast(`Batch caption failed: ${err.message}`);
+    } finally {
+      if (clipBtn) clipBtn.disabled = false;
+      if (allBtn) allBtn.disabled = false;
+    }
+  }
+
   function switchTab(tabName) {
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === tabName);
@@ -1072,6 +1226,11 @@
     $("btn-save-transcript").addEventListener("click", () => {
       patchActiveClip({ transcript: $("transcript-editor").value.trim() }, "Captions synced to transcript");
     });
+
+    // Free local Whisper auto-captions
+    $("btn-install-whisper")?.addEventListener("click", installWhisper);
+    $("btn-whisper-clip")?.addEventListener("click", transcribeActiveClip);
+    $("btn-whisper-all")?.addEventListener("click", transcribeAllClips);
 
     // Viral Copy
     document.querySelectorAll("#tone-chips .chip").forEach((chip) => {
