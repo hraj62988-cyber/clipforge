@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import shutil
@@ -15,8 +16,9 @@ from urllib.parse import urlparse
 import numpy as np
 import yt_dlp
 
+from .captions import normalize_word_timings
 from .config import PROJECTS_DIR, UPLOADS_DIR
-from .models import SourceMetadata
+from .models import SourceMetadata, WordToken
 
 
 def probe_video(video_path: Path) -> dict:
@@ -357,15 +359,225 @@ def _can_stream_copy_mp4(meta: dict) -> bool:
     return video_ok and audio_ok
 
 
+_SUB_TIME_RE = re.compile(
+    r"(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})"
+)
+_CUE_RANGE_RE = re.compile(
+    r"((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})"
+)
+_INLINE_TAG_RE = re.compile(r"<((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})>")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _parse_ts(ts: str) -> float:
+    m = _SUB_TIME_RE.match(ts.strip())
+    if not m:
+        return 0.0
+    hours = int(m.group(1) or 0)
+    minutes = int(m.group(2))
+    seconds = int(m.group(3))
+    ms = int(m.group(4))
+    return hours * 3600.0 + minutes * 60.0 + seconds + ms / 1000.0
+
+
+def download_platform_subtitles(
+    url: str,
+    out_dir: Path,
+    preferred_langs: Optional[list[str]] = None,
+) -> Optional[Path]:
+    """Download platform manual or auto subtitles (VTT/SRT, KB-sized) without downloading video.
+
+    Returns the best downloaded subtitle file path, or None if unavailable.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    langs = preferred_langs or ["en.*", "en", "hi.*", "hi"]
+    sub_template = str(out_dir / "subs.%(ext)s")
+
+    # Clean stale subtitle files if any
+    for old in out_dir.glob("subs.*"):
+        old.unlink(missing_ok=True)
+
+    # First try manual subtitles (higher accuracy than auto-generated), then fall back to auto subs
+    for is_auto in (False, True):
+        opts = {
+            "skip_download": True,
+            "writesubtitles": not is_auto,
+            "writeautomaticsub": is_auto,
+            "subtitleslangs": langs,
+            "subtitlesformat": "vtt/srt/best",
+            "outtmpl": sub_template,
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "no_color": True,
+            "socket_timeout": 15,
+            "retries": 2,
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.extract_info(url, download=True)
+        except Exception:
+            continue
+
+        candidates = sorted(
+            p for p in out_dir.glob("subs.*")
+            if p.suffix.lower() in (".vtt", ".srt") and p.stat().st_size > 0
+        )
+        if candidates:
+            # Prefer English or Hindi exact matches if multiple languages downloaded
+            for pref in (".en.", ".en-orig.", ".hi."):
+                for p in candidates:
+                    if pref in p.name.lower():
+                        return p
+            return candidates[0]
+
+    return None
+
+
+def parse_subtitle_file_to_words(sub_path: Path) -> list[WordToken]:
+    """Parse a WebVTT or SRT file into absolute-time WordTokens.
+
+    Handles YouTube's inline word-level timestamps (`<00:00:01.200><c> word</c>`)
+    and deduplicates rolling duplicate lines emitted by auto-captions.
+    """
+    if not sub_path.exists():
+        return []
+    raw = sub_path.read_text(encoding="utf-8", errors="ignore")
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+
+    blocks = re.split(r"\n\s*\n", raw)
+    words: list[WordToken] = []
+    last_line_text = ""
+
+    for block in blocks:
+        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        if lines[0].upper().startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+            continue
+
+        range_idx = -1
+        range_match = None
+        for idx, ln in enumerate(lines):
+            m = _CUE_RANGE_RE.search(ln)
+            if m:
+                range_idx = idx
+                range_match = m
+                break
+        if range_idx < 0 or range_match is None:
+            continue
+
+        cue_start = _parse_ts(range_match.group(1))
+        cue_end = _parse_ts(range_match.group(2))
+        if cue_end <= cue_start:
+            continue
+
+        text_lines = lines[range_idx + 1 :]
+        if not text_lines:
+            continue
+
+        joined_raw = " ".join(text_lines)
+
+        # Case 1: Inline word-level timestamps (YouTube auto-captions VTT)
+        if _INLINE_TAG_RE.search(joined_raw):
+            # YouTube rolling VTT often puts the previous line without inline tags first,
+            # followed by the new line with inline `<timestamp><c> word</c>` tags.
+            tagged_line = next((ln for ln in text_lines if _INLINE_TAG_RE.search(ln)), joined_raw)
+            parts = _INLINE_TAG_RE.split(tagged_line)
+            # parts alternates: [text0, ts1, text1, ts2, text2, ...]
+            timed_chunks: list[tuple[float, str]] = []
+            cur_ts = cue_start
+            for i in range(0, len(parts), 2):
+                chunk_txt = html.unescape(_HTML_TAG_RE.sub("", parts[i])).strip()
+                if chunk_txt:
+                    timed_chunks.append((cur_ts, chunk_txt))
+                if i + 1 < len(parts):
+                    cur_ts = max(cur_ts, _parse_ts(parts[i + 1]))
+
+            if timed_chunks:
+                for idx, (t_start, chunk_txt) in enumerate(timed_chunks):
+                    t_end = timed_chunks[idx + 1][0] if idx + 1 < len(timed_chunks) else cue_end
+                    t_end = max(t_start + 0.08, t_end)
+                    toks = [t for t in chunk_txt.split() if t]
+                    if not toks:
+                        continue
+                    step = (t_end - t_start) / len(toks)
+                    for j, tok in enumerate(toks):
+                        w_s = t_start + j * step
+                        w_e = max(w_s + 0.04, t_start + (j + 1) * step)
+                        # Skip immediate duplicate word with identical timing
+                        if words and words[-1].word.lower() == tok.lower() and abs(words[-1].start - w_s) < 0.25:
+                            continue
+                        words.append(WordToken(word=tok, start=w_s, end=w_e))
+                last_line_text = " ".join(c[1] for c in timed_chunks).strip().lower()
+                continue
+
+        # Case 2: Standard cue-level SRT/VTT (no inline word timestamps)
+        clean_text = html.unescape(_HTML_TAG_RE.sub("", joined_raw))
+        clean_text = re.sub(r"\s+", " ", clean_text).strip()
+        if not clean_text:
+            continue
+        low = clean_text.lower()
+        # Skip exact duplicate rolling cues
+        if low == last_line_text:
+            continue
+        if last_line_text and low.startswith(last_line_text) and len(low) > len(last_line_text):
+            clean_text = clean_text[len(last_line_text) :].strip()
+            low = clean_text.lower()
+            if not clean_text:
+                continue
+        last_line_text = low
+
+        toks = [t for t in clean_text.split() if t]
+        if not toks:
+            continue
+        step = (cue_end - cue_start) / len(toks)
+        for i, tok in enumerate(toks):
+            w_s = cue_start + i * step
+            w_e = max(w_s + 0.04, cue_start + (i + 1) * step)
+            words.append(WordToken(word=tok, start=w_s, end=w_e))
+
+    words.sort(key=lambda w: w.start)
+    return words
+
+
+def slice_subtitle_words(
+    all_words: list[WordToken],
+    start: float,
+    end: float,
+) -> tuple[str, list[WordToken]]:
+    """Extract normalized, non-overlapping clip-relative words from source-level subtitles."""
+    if not all_words or end <= start:
+        return "", []
+    duration = max(0.5, end - start)
+    sliced: list[WordToken] = []
+    for w in all_words:
+        if w.end <= start:
+            continue
+        if w.start >= end:
+            break
+        rel_s = max(0.0, w.start - start)
+        rel_e = min(duration, max(rel_s + 0.04, w.end - start))
+        if rel_s >= duration:
+            continue
+        sliced.append(WordToken(word=w.word, start=rel_s, end=rel_e))
+    if not sliced:
+        return "", []
+    safe_words = normalize_word_timings(sliced, max_duration=duration)
+    transcript = " ".join(w.word for w in safe_words).strip()
+    return transcript, safe_words
+
+
 def ingest_from_url(
     url: str,
     streamer_name: Optional[str] = None,
     max_duration_sec: int = 600,
     quality_mode: str = "1080p",
     progress_callback: Optional[Callable[[dict], None]] = None,
+    project_id: Optional[str] = None,
 ) -> SourceMetadata:
     """Download a live stream snippet or VOD (>720p preferred) using turbo yt-dlp / aria2c."""
-    project_id = uuid.uuid4().hex[:10]
+    project_id = project_id or uuid.uuid4().hex[:10]
     proj_dir = PROJECTS_DIR / project_id
     proj_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(proj_dir / "source.%(ext)s")

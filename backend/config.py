@@ -64,7 +64,7 @@ def get_runtime_settings() -> dict[str, object]:
         "aria2_installed": aria2_installed,
         "download_engine": "aria2c 16×" if aria2_installed else "yt-dlp 16× chunked",
         "whisper_installed": whisper_installed,
-        "whisper_model": (os.getenv("WHISPER_MODEL") or "base").strip().lower(),
+        "whisper_model": (os.getenv("WHISPER_MODEL") or "small").strip().lower(),
     }
 
 

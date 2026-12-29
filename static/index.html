@@ -332,9 +332,9 @@
                 <div>
                   <label for="whisper-model" class="field-label-sm">Model</label>
                   <select id="whisper-model" class="select">
-                    <option value="tiny">Tiny (~75 MB · Fastest)</option>
-                    <option value="base" selected>Base (~145 MB · Best)</option>
-                    <option value="small">Small (~465 MB · Accurate)</option>
+                    <option value="tiny">Tiny (~75 MB · Smallest)</option>
+                    <option value="base">Base (~145 MB · Light)</option>
+                    <option value="small" selected>Small (~465 MB · Default)</option>
                     <option value="medium">Medium (~1.5 GB · Studio)</option>
                   </select>
                 </div>
@@ -702,7 +702,22 @@
               <option value="max_hd">Max HD — 1440p / 4K (&gt;720p best available)</option>
             </select>
           </div>
-          <p class="muted-xs" style="margin-top:8px;">Automatically detects and cuts every viral highlight clip for YouTube Shorts &amp; Instagram Reels.</p>
+          <div style="margin-top:8px;">
+            <label class="checkbox-row" style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;">
+              <input type="checkbox" id="ingest-auto-caption" checked />
+              <span>Parallel captions: subtitles first (~0 MB), Whisper fallback</span>
+            </label>
+            <div style="margin-top:6px;">
+              <label for="ingest-whisper-model" class="field-label-sm">Parallel Whisper Model</label>
+              <select id="ingest-whisper-model" class="select">
+                <option value="tiny">Tiny (~75 MB · Smallest &amp; fastest)</option>
+                <option value="base">Base (~145 MB · Light)</option>
+                <option value="small" selected>Small (~465 MB · Default accurate)</option>
+                <option value="medium">Medium (~1.5 GB · Studio)</option>
+              </select>
+            </div>
+          </div>
+          <p class="muted-xs" style="margin-top:8px;">Downloads video, platform subtitles, and Whisper <strong>in parallel</strong> so you don't wait twice.</p>
           <button class="btn btn-accent btn-full" id="btn-ingest-url" type="button" style="margin-top:10px;">Fetch &amp; AI Clip Stream</button>
           <div class="ingest-progress hidden" id="ingest-progress">
             <div class="row-between" style="margin-bottom:4px;">
@@ -716,6 +731,7 @@
               <span class="muted-xs" id="ingest-progress-msg">Starting...</span>
               <span class="muted-xs" id="ingest-progress-meta"></span>
             </div>
+            <div class="muted-xs" id="ingest-progress-captions" style="margin-top:4px;opacity:0.9;"></div>
           </div>
         </div>
 

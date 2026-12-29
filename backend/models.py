@@ -117,6 +117,7 @@ class ClipSegment(BaseModel):
     cam_crop: CamCropConfig = Field(default_factory=CamCropConfig)
     transcript: str = ""
     words: list[WordToken] = Field(default_factory=list)
+    caption_source: Optional[str] = None  # "subtitles", "whisper", "manual", or None
     style: SubtitleStyle = Field(default_factory=SubtitleStyle)
     copy_pack: ViralCopy = Field(default_factory=ViralCopy)
     hook: HookConfig = Field(default_factory=HookConfig)
@@ -161,6 +162,9 @@ class IngestUrlRequest(BaseModel):
     max_clip_sec: int = Field(default=42, ge=10, le=90)
     layout: LayoutMode = "split"
     quality_mode: Literal["1080p", "max_hd"] = "1080p"
+    auto_caption: bool = True
+    prefer_subtitles: bool = True
+    whisper_model: Optional[str] = None
 
 
 class StylePromptRequest(BaseModel):

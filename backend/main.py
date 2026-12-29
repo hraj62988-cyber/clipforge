@@ -47,7 +47,15 @@ from .storage import (
     save_project_atomic,
 )
 from .copywriter import generate_viral_copy
-from .ingest import generate_demo_stream, ingest_from_upload, ingest_from_url, is_aria2_available
+from .ingest import (
+    download_platform_subtitles,
+    generate_demo_stream,
+    ingest_from_upload,
+    ingest_from_url,
+    is_aria2_available,
+    parse_subtitle_file_to_words,
+    slice_subtitle_words,
+)
 from .models import (
     CamCropConfig,
     ClipSegment,
@@ -79,7 +87,13 @@ from .publisher import (
 )
 from .renderer import render_vertical_clip
 from .scheduler import cancel_post, enqueue_posts, execute_post, list_posts, start_scheduler, stop_scheduler
-from .transcriber import get_whisper_status, install_whisper_runtime, transcribe_clip
+from .transcriber import (
+    get_default_model,
+    get_whisper_status,
+    install_whisper_runtime,
+    prepare_whisper_model,
+    transcribe_clip,
+)
 
 
 @asynccontextmanager
@@ -225,15 +239,80 @@ def _prune_ingest_jobs(max_keep: int = 25) -> None:
 
 def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
     try:
+        url = req.url.strip()
+        project_id = uuid.uuid4().hex[:10]
+        proj_dir = PROJECTS_DIR / project_id
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        whisper_model = (req.whisper_model or get_default_model()).strip().lower()
+
         def _on_progress(data: dict) -> None:
             _update_ingest_job(job_id, **data)
 
+        # Parallel Thread B: install faster-whisper (if needed) + download/warm model
+        whisper_result: dict[str, object] = {"ok": False, "detail": ""}
+        whisper_thread: Optional[threading.Thread] = None
+        if req.auto_caption:
+            _update_ingest_job(
+                job_id,
+                whisper_phase="starting",
+                whisper_model=whisper_model,
+                whisper_message=f"Preparing Whisper '{whisper_model}' in parallel...",
+            )
+
+            def _whisper_worker() -> None:
+                def _w_prog(phase: str, msg: str) -> None:
+                    _update_ingest_job(
+                        job_id,
+                        whisper_phase=phase,
+                        whisper_message=msg,
+                    )
+                ok, detail = prepare_whisper_model(
+                    model_size=whisper_model,
+                    progress_callback=_w_prog,
+                )
+                whisper_result["ok"] = ok
+                whisper_result["detail"] = detail
+
+            whisper_thread = threading.Thread(target=_whisper_worker, daemon=True)
+            whisper_thread.start()
+
+        # Parallel Thread C: grab lightweight platform subtitles (VTT/SRT, ~0 MB)
+        subs_result: dict[str, object] = {"path": None}
+        subs_thread: Optional[threading.Thread] = None
+        if req.auto_caption and req.prefer_subtitles:
+            _update_ingest_job(
+                job_id,
+                subs_status="downloading",
+                subs_message="Checking platform subtitles in parallel...",
+            )
+
+            def _subs_worker() -> None:
+                sub_path = download_platform_subtitles(url, proj_dir)
+                subs_result["path"] = sub_path
+                if sub_path:
+                    _update_ingest_job(
+                        job_id,
+                        subs_status="found",
+                        subs_message=f"Subtitles ready ({sub_path.name})",
+                    )
+                else:
+                    _update_ingest_job(
+                        job_id,
+                        subs_status="none",
+                        subs_message=f"No subtitles found — will use Whisper '{whisper_model}'",
+                    )
+
+            subs_thread = threading.Thread(target=_subs_worker, daemon=True)
+            subs_thread.start()
+
+        # Main thread: turbo >720p video download runs concurrently with Whisper & subtitles
         source = ingest_from_url(
-            url=req.url.strip(),
+            url=url,
             streamer_name=req.streamer_name,
             max_duration_sec=req.max_duration_sec,
             quality_mode=req.quality_mode,
             progress_callback=_on_progress,
+            project_id=project_id,
         )
         # Immediately persist downloaded video so it is never lost if analysis is interrupted
         settings = get_runtime_settings()
@@ -242,7 +321,7 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
         _update_ingest_job(
             job_id,
             phase="analyzing",
-            percent=99.0,
+            percent=94.0,
             message=f"Downloaded {source.width}×{source.height} — detecting top highlights...",
         )
         clips = asyncio.run(
@@ -254,15 +333,104 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
                 layout=req.layout,
             )
         )
+
+        # Save clips right away before captioning
         state = ProjectState(source=source, clips=clips, ai_mode=str(settings["ai_provider"]))
         _save_project(state)
+
+        sub_captioned = 0
+        whisper_captioned = 0
+        caption_note = ""
+
+        if req.auto_caption and clips:
+            clips_needing_whisper: list[ClipSegment] = []
+
+            # Step 1: Use instant platform subtitles first (~0 MB) when available
+            if subs_thread is not None:
+                subs_thread.join(timeout=20.0)
+            sub_path = subs_result.get("path")
+            if isinstance(sub_path, Path) and sub_path.exists():
+                try:
+                    all_words = parse_subtitle_file_to_words(sub_path)
+                except Exception:
+                    all_words = []
+                if all_words:
+                    for clip in clips:
+                        txt, clip_words = slice_subtitle_words(all_words, clip.start, clip.end)
+                        if clip_words and txt:
+                            clip.transcript = txt
+                            clip.words = clip_words
+                            clip.caption_source = "subtitles"
+                            clip.rendered_url = None
+                            clip.compliance = evaluate_compliance(clip, source)
+                            sub_captioned += 1
+                        else:
+                            clips_needing_whisper.append(clip)
+                else:
+                    clips_needing_whisper = list(clips)
+            else:
+                clips_needing_whisper = list(clips)
+
+            # Step 2: Run Whisper on any clips without platform subtitles (model already prepared in parallel!)
+            if clips_needing_whisper and whisper_thread is not None:
+                if whisper_thread.is_alive():
+                    _update_ingest_job(
+                        job_id,
+                        phase="captioning",
+                        percent=96.0,
+                        message=f"Finishing parallel Whisper '{whisper_model}' setup...",
+                    )
+                    whisper_thread.join()
+
+                if whisper_result.get("ok") and source.has_audio:
+                    total_w = len(clips_needing_whisper)
+                    for idx, clip in enumerate(clips_needing_whisper, start=1):
+                        _update_ingest_job(
+                            job_id,
+                            phase="captioning",
+                            percent=round(96.0 + (idx / max(1, total_w)) * 3.5, 1),
+                            whisper_phase="transcribing",
+                            whisper_message=f"Whisper '{whisper_model}' captioning clip {idx}/{total_w}...",
+                            message=f"Captioning clip {idx}/{total_w} with Whisper ({whisper_model})...",
+                        )
+                        try:
+                            transcribe_clip(clip, source, model_size=whisper_model, language="auto")
+                            clip.compliance = evaluate_compliance(clip, source)
+                            whisper_captioned += 1
+                        except Exception:
+                            pass
+                    _update_ingest_job(
+                        job_id,
+                        whisper_phase="done",
+                        whisper_message=f"Whisper ({whisper_model}) captioned {whisper_captioned}/{total_w} clips",
+                    )
+                elif not whisper_result.get("ok"):
+                    _update_ingest_job(
+                        job_id,
+                        whisper_phase="error",
+                        whisper_message=str(whisper_result.get("detail") or "Whisper unavailable"),
+                    )
+
+            state = ProjectState(source=source, clips=clips, ai_mode=str(settings["ai_provider"]))
+            _save_project(state)
+
+            parts = []
+            if sub_captioned:
+                parts.append(f"{sub_captioned} from subtitles")
+            if whisper_captioned:
+                parts.append(f"{whisper_captioned} from Whisper {whisper_model}")
+            if parts:
+                caption_note = f" · Captions: {', '.join(parts)}"
+
         _update_ingest_job(
             job_id,
             status="done",
             phase="done",
             percent=100.0,
             resolution=f"{source.width}×{source.height}",
-            message=f"Ready! {source.width}×{source.height} auto-cut into {len(clips)} viral highlights.",
+            captioned_subtitles=sub_captioned,
+            captioned_whisper=whisper_captioned,
+            message=f"Ready! {source.width}×{source.height} auto-cut into {len(clips)} highlights{caption_note}.",
             project=state.model_dump(),
         )
     except Exception as exc:
@@ -277,10 +445,11 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
 
 @app.post("/api/ingest/url/start")
 def start_ingest_url(req: IngestUrlRequest) -> dict:
-    """Start a turbo >720p URL download in the background and return a job_id for live speed polling."""
+    """Start a turbo >720p URL download in parallel with subtitles + Whisper setup."""
     _prune_ingest_jobs()
     job_id = uuid.uuid4().hex[:12]
     engine = "aria2c 16×" if is_aria2_available() else "yt-dlp 16× chunked"
+    whisper_model = (req.whisper_model or get_default_model()).strip().lower()
     with _INGEST_JOBS_LOCK:
         _INGEST_JOBS[job_id] = {
             "job_id": job_id,
@@ -296,12 +465,27 @@ def start_ingest_url(req: IngestUrlRequest) -> dict:
             "eta_sec": None,
             "resolution": None,
             "message": f"Starting turbo download ({engine})...",
+            "whisper_phase": "starting" if req.auto_caption else "disabled",
+            "whisper_model": whisper_model,
+            "whisper_message": (
+                f"Preparing Whisper '{whisper_model}' in parallel..."
+                if req.auto_caption
+                else "Auto-caption disabled"
+            ),
+            "subs_status": "downloading" if (req.auto_caption and req.prefer_subtitles) else "skipped",
+            "subs_message": (
+                "Checking platform subtitles in parallel..."
+                if (req.auto_caption and req.prefer_subtitles)
+                else ""
+            ),
+            "captioned_subtitles": 0,
+            "captioned_whisper": 0,
             "error": None,
             "project": None,
         }
     t = threading.Thread(target=_run_ingest_job, args=(job_id, req), daemon=True)
     t.start()
-    return {"job_id": job_id, "engine": engine}
+    return {"job_id": job_id, "engine": engine, "whisper_model": whisper_model}
 
 
 @app.get("/api/ingest/jobs/{job_id}")

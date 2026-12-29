@@ -1025,6 +1025,8 @@
       const st = await api("/api/captions/whisper/status");
       state.whisper = st;
       if (modelSel && st.default_model) modelSel.value = st.default_model;
+      const ingestModelSel = $("ingest-whisper-model");
+      if (ingestModelSel && st.default_model) ingestModelSel.value = st.default_model;
 
       if (st.installed) {
         badge.textContent = "Ready · Free";
@@ -1524,7 +1526,10 @@
       const fillEl = $("ingest-progress-fill");
       const msgEl = $("ingest-progress-msg");
       const metaEl = $("ingest-progress-meta");
+      const captionsEl = $("ingest-progress-captions");
       const btn = $("btn-ingest-url");
+      const autoCaption = $("ingest-auto-caption") ? $("ingest-auto-caption").checked : true;
+      const whisperModel = $("ingest-whisper-model")?.value || "small";
 
       if (!url) {
         status.className = "ingest-status error";
@@ -1539,6 +1544,11 @@
       fillEl.style.width = "1%";
       msgEl.textContent = "Resolving >720p stream...";
       metaEl.textContent = "";
+      if (captionsEl) {
+        captionsEl.textContent = autoCaption
+          ? `Captions: checking subtitles & preparing Whisper (${whisperModel}) in parallel...`
+          : "";
+      }
       btn.disabled = true;
 
       try {
@@ -1549,6 +1559,9 @@
             url,
             streamer_name: $("ingest-streamer-input").value.trim() || null,
             quality_mode: $("ingest-quality-mode")?.value || "1080p",
+            auto_caption: autoCaption,
+            prefer_subtitles: autoCaption,
+            whisper_model: whisperModel,
           }),
         });
         const jobId = startResp.job_id;
@@ -1567,6 +1580,8 @@
             speedEl.textContent = "Processing video...";
           } else if (job.phase === "analyzing") {
             speedEl.textContent = "AI clipping...";
+          } else if (job.phase === "captioning") {
+            speedEl.textContent = "Captioning...";
           } else {
             speedEl.textContent = job.engine || "Turbo download";
           }
@@ -1581,14 +1596,26 @@
           }
           metaEl.textContent = parts.join(" · ");
 
+          if (captionsEl && autoCaption) {
+            const cParts = [];
+            if (job.subs_message) cParts.push(job.subs_message);
+            if (job.whisper_message) cParts.push(job.whisper_message);
+            captionsEl.textContent = cParts.join(" · ");
+          }
+
           if (job.status === "done" && job.project) {
             loadProject(job.project);
             await refreshProjectsList();
+            if (autoCaption) refreshWhisperStatus();
             $("modal-ingest").classList.add("hidden");
             progressBox.classList.add("hidden");
             status.classList.add("hidden");
             const resLabel = job.resolution ? ` (${job.resolution})` : "";
-            toast(`Auto-cut ${job.project.clips?.length || 0} viral highlights${resLabel}!`, "ok");
+            const capParts = [];
+            if (job.captioned_subtitles > 0) capParts.push(`${job.captioned_subtitles} subs`);
+            if (job.captioned_whisper > 0) capParts.push(`${job.captioned_whisper} Whisper`);
+            const capNote = capParts.length ? ` · Captions: ${capParts.join(", ")}` : "";
+            toast(`Auto-cut ${job.project.clips?.length || 0} clips${resLabel}${capNote}!`, "ok");
             break;
           }
           if (job.status === "error") {

@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from .captions import normalize_word_timings
 from .config import DATA_DIR, PROJECTS_DIR
@@ -19,9 +19,9 @@ WHISPER_CACHE_DIR = DATA_DIR / "whisper_models"
 WHISPER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 AVAILABLE_MODELS: list[dict[str, str]] = [
-    {"id": "tiny", "label": "Tiny (Fastest · ~75 MB)", "hint": "Quick drafts, lowest RAM"},
-    {"id": "base", "label": "Base (Recommended · ~145 MB)", "hint": "Best speed & accuracy balance"},
-    {"id": "small", "label": "Small (Accurate · ~465 MB)", "hint": "Great for accents & Hindi/Hinglish"},
+    {"id": "tiny", "label": "Tiny (Smallest · ~75 MB)", "hint": "Fastest download, lowest RAM"},
+    {"id": "base", "label": "Base (Light · ~145 MB)", "hint": "Good speed & accuracy balance"},
+    {"id": "small", "label": "Small (Default · ~465 MB)", "hint": "High accuracy for accents & Hindi/Hinglish"},
     {"id": "medium", "label": "Medium (Studio · ~1.5 GB)", "hint": "Highest accuracy, slower on CPU"},
 ]
 VALID_MODEL_IDS = {m["id"] for m in AVAILABLE_MODELS}
@@ -45,8 +45,8 @@ def is_whisper_installed() -> bool:
 
 
 def get_default_model() -> str:
-    env_model = (os.getenv("WHISPER_MODEL") or "base").strip().lower()
-    return env_model if env_model in VALID_MODEL_IDS else "base"
+    env_model = (os.getenv("WHISPER_MODEL") or "small").strip().lower()
+    return env_model if env_model in VALID_MODEL_IDS else "small"
 
 
 def get_whisper_status() -> dict:
@@ -76,7 +76,7 @@ def get_whisper_status() -> dict:
 
 
 def install_whisper_runtime() -> dict:
-    """One-click install of faster-whisper (100% free & local) via pip."""
+    """One-click install of faster-whisper (100% free & local) via pip with reduced disk cache."""
     if is_whisper_installed():
         return {"ok": True, "already_installed": True, **get_whisper_status()}
 
@@ -87,7 +87,10 @@ def install_whisper_runtime() -> dict:
         _INSTALL_STATE["error"] = None
 
     try:
-        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "faster-whisper"]
+        cmd = [
+            sys.executable, "-m", "pip", "install",
+            "--no-cache-dir", "--prefer-binary", "--upgrade", "faster-whisper",
+        ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if res.returncode != 0:
             err = (res.stderr or res.stdout or "pip install failed").strip()[-600:]
@@ -108,7 +111,7 @@ def _get_whisper_model(model_size: str):
     """Lazily load and cache a WhisperModel instance for fast repeated transcriptions."""
     size = (model_size or get_default_model()).strip().lower()
     if size not in VALID_MODEL_IDS:
-        size = "base"
+        size = get_default_model()
 
     with _MODEL_LOCK:
         cached = _MODEL_CACHE.get(size)
@@ -117,7 +120,7 @@ def _get_whisper_model(model_size: str):
 
         from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
-        # Prefer CPU int8 for maximum reliability across Windows/Linux/macOS without requiring cuDNN
+        # Prefer CPU int8 for smallest download/memory footprint & maximum reliability without cuDNN
         model = WhisperModel(
             size,
             device="cpu",
@@ -126,6 +129,58 @@ def _get_whisper_model(model_size: str):
         )
         _MODEL_CACHE[size] = model
         return model, size
+
+
+def prepare_whisper_model(
+    model_size: Optional[str] = None,
+    progress_callback: Optional[Callable[[str, str], None]] = None,
+) -> tuple[bool, str]:
+    """Ensure faster-whisper is installed and the requested model is downloaded & warmed up.
+
+    Designed to run in a background thread in parallel with video download so the user
+    never waits sequentially for Whisper setup after the video finishes downloading.
+    """
+    resolved = (model_size or get_default_model()).strip().lower()
+    if resolved not in VALID_MODEL_IDS:
+        resolved = get_default_model()
+
+    def _report(phase: str, msg: str) -> None:
+        if progress_callback:
+            try:
+                progress_callback(phase, msg)
+            except Exception:
+                pass
+
+    try:
+        if not is_whisper_installed():
+            _report("installing", "Installing free local Whisper in parallel...")
+            res = install_whisper_runtime()
+            if not res.get("ok") and not is_whisper_installed():
+                # If another thread was installing simultaneously, wait briefly for it
+                deadline = time.monotonic() + 180.0
+                while not is_whisper_installed() and time.monotonic() < deadline:
+                    with _INSTALL_LOCK:
+                        still_installing = bool(_INSTALL_STATE["installing"])
+                    if not still_installing:
+                        break
+                    time.sleep(0.5)
+            if not is_whisper_installed():
+                msg = str(res.get("message") or "Whisper install failed")
+                _report("error", msg)
+                return False, msg
+
+        if resolved in _MODEL_CACHE:
+            _report("ready", f"Whisper ({resolved}) ready & cached!")
+            return True, resolved
+
+        _report("downloading_model", f"Downloading Whisper '{resolved}' model in parallel...")
+        _get_whisper_model(resolved)
+        _report("ready", f"Whisper ({resolved}) ready!")
+        return True, resolved
+    except Exception as exc:
+        msg = f"Whisper setup skipped: {exc}"
+        _report("error", msg)
+        return False, msg
 
 
 def _extract_clip_audio_wav(source_path: Path, start: float, duration: float, out_wav: Path) -> None:
@@ -273,6 +328,7 @@ def transcribe_clip(
     if transcript:
         clip.transcript = transcript
         clip.words = words
+        clip.caption_source = "whisper"
         clip.rendered_url = None
         if source.detected_language in ("", "auto", "en") and detected_lang:
             source.detected_language = detected_lang
