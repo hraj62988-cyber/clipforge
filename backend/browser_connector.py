@@ -290,6 +290,68 @@ def start_browser_connect(platform: Platform) -> dict:
     return {"started": True, "status": get_browser_connector_status()}
 
 
+def _select_all_shortcut() -> str:
+    return "Meta+A" if sys.platform == "darwin" else "Control+A"
+
+
+def _cleanup_stale_locks(profile_dir: Path) -> None:
+    """Remove leftover Chromium Singleton lock files from a previous crashed session."""
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        fp = profile_dir / name
+        try:
+            if fp.exists() or fp.is_symlink():
+                fp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _save_error_screenshot(page, platform: Platform) -> Optional[str]:
+    """Save a diagnostic screenshot when an upload fails so the user can see what went wrong."""
+    try:
+        out = BROWSER_SESSIONS_DIR / f"last_{platform}_error.png"
+        page.screenshot(path=str(out), timeout=10000)
+        return str(out)
+    except Exception:
+        return None
+
+
+def _launch_upload_context(playwright, pdir: Path, width: int = 1280, height: int = 900):
+    """Launch persistent Chromium context using --headless=new for modern bot/UI compatibility."""
+    _cleanup_stale_locks(pdir)
+    base_args = [
+        "--disable-blink-features=AutomationControlled",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-dev-shm-usage",
+    ]
+    try:
+        return playwright.chromium.launch_persistent_context(
+            user_data_dir=str(pdir),
+            headless=False,
+            viewport={"width": width, "height": height},
+            args=["--headless=new", *base_args],
+        )
+    except Exception:
+        return playwright.chromium.launch_persistent_context(
+            user_data_dir=str(pdir),
+            headless=True,
+            viewport={"width": width, "height": height},
+            args=base_args,
+        )
+
+
+def _replace_field_text(page, locator, text: str) -> None:
+    """Replace content inside a contenteditable or input element safely (supports emojis & newlines)."""
+    locator.click(timeout=15000)
+    page.keyboard.press(_select_all_shortcut())
+    page.keyboard.press("Backspace")
+    page.wait_for_timeout(150)
+    if text:
+        # insert_text handles Unicode, emojis, and newlines without pressing Enter/submit
+        page.keyboard.insert_text(text)
+    page.wait_for_timeout(200)
+
+
 def _format_yt_schedule_local(publish_at: str) -> tuple[str, str, str]:
     """Convert UTC ISO timestamp to local (date_str, time_str, display_label) rounded to 15-min slot."""
     from datetime import timedelta
@@ -341,20 +403,14 @@ def _apply_youtube_studio_schedule(page, publish_at: str) -> str:
         page.wait_for_timeout(500)
         date_input = page.locator("tp-yt-paper-dialog input, ytcp-date-picker input, iron-input input").first
         date_input.wait_for(state="visible", timeout=8000)
-        date_input.click()
-        page.keyboard.press("Control+A")
-        page.keyboard.press("Meta+A")
-        page.keyboard.type(date_str)
+        _replace_field_text(page, date_input, date_str)
         page.keyboard.press("Enter")
         page.wait_for_timeout(600)
 
     # Fill time picker (accepts "9:30 AM" / "21:30")
     time_input = page.locator("#time-of-day-container input, ytcp-form-input-container#time-of-day-container input").first
     if time_input.is_visible(timeout=8000):
-        time_input.click()
-        page.keyboard.press("Control+A")
-        page.keyboard.press("Meta+A")
-        page.keyboard.type(time_str)
+        _replace_field_text(page, time_input, time_str)
         page.keyboard.press("Enter")
         page.wait_for_timeout(600)
 
@@ -364,19 +420,50 @@ def _apply_youtube_studio_schedule(page, publish_at: str) -> str:
 def _wait_for_youtube_upload_complete(page, timeout_sec: int = 300) -> None:
     """Wait until YouTube Studio finishes transferring the video bytes before clicking Schedule/Done."""
     elapsed = 0
+    seen_progress_or_ready = 0
     while elapsed < timeout_sec:
         try:
-            prog = page.locator("span.progress-label.ytcp-video-upload-progress").first
+            prog = page.locator(
+                "span.progress-label.ytcp-video-upload-progress, ytcp-video-upload-progress span"
+            ).first
             if prog.is_visible(timeout=1500):
-                txt = (prog.inner_text() or "").lower()
-                if "uploading" not in txt:
+                txt = (prog.inner_text() or "").lower().strip()
+                if any(k in txt for k in ("uploading", "remaining")):
+                    seen_progress_or_ready = 0
+                elif any(k in txt for k in ("complete", "processing", "check", "finished")):
                     return
+                elif txt:
+                    seen_progress_or_ready += 1
+                    if seen_progress_or_ready >= 2:
+                        return
             else:
-                return
+                done_btn = page.locator("#done-button").first
+                if done_btn.is_visible(timeout=1000) and done_btn.is_enabled():
+                    aria_dis = (done_btn.get_attribute("aria-disabled") or "").lower()
+                    if aria_dis != "true":
+                        seen_progress_or_ready += 1
+                        if seen_progress_or_ready >= 3:
+                            return
         except Exception:
-            return
+            pass
         page.wait_for_timeout(2000)
         elapsed += 2
+
+
+def _wait_for_button_enabled(page, locator, timeout_sec: int = 30) -> bool:
+    """Wait until a Polymer/ARIA button is visible and not disabled."""
+    elapsed = 0.0
+    while elapsed < timeout_sec:
+        try:
+            if locator.is_visible(timeout=1000) and locator.is_enabled():
+                aria_dis = (locator.get_attribute("aria-disabled") or "").lower()
+                if aria_dis != "true":
+                    return True
+        except Exception:
+            pass
+        page.wait_for_timeout(500)
+        elapsed += 0.5
+    return False
 
 
 def _upload_youtube_sync(
@@ -391,75 +478,106 @@ def _upload_youtube_sync(
     pdir = _profile_dir("youtube")
     if not pdir.exists():
         return {"status": "not_configured", "message": "YouTube not connected. Click 'Connect YouTube' first."}
+    if not mp4_path.exists():
+        return {"status": "error", "message": f"Rendered video not found: {mp4_path}"}
 
     from playwright.sync_api import sync_playwright
 
     title = (clip.copy_pack.youtube_title or clip.title or "ClipForge Short").strip()[:100]
     description = (clip.copy_pack.youtube_description or "").strip()[:5000]
+    step = "starting_browser"
 
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=str(pdir),
-            headless=True,
-            viewport={"width": 1280, "height": 900},
-            args=["--disable-blink-features=AutomationControlled", "--no-first-run"],
-        )
+        context = _launch_upload_context(p, pdir, width=1280, height=900)
+        page = None
         try:
             page = context.pages[0] if context.pages else context.new_page()
+            step = "opening_studio"
             page.goto("https://studio.youtube.com/", wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(3000)
+            page.wait_for_timeout(3500)
 
-            if "accounts.google.com" in (page.url or "").lower():
+            cur_url = (page.url or "").lower()
+            if "accounts.google.com" in cur_url or "signin" in cur_url:
                 _update_platform_meta("youtube", connected=False, error="Session expired — reconnect YouTube.")
                 return {
                     "status": "error",
                     "message": "Your YouTube session expired. Click 'Connect YouTube' to sign in again.",
                 }
 
-            # Open Create -> Upload videos dialog
-            create_btn = page.locator("#create-icon, ytcp-button#create-icon, button[aria-label*='Create' i]").first
-            create_btn.click(timeout=20000)
-            page.wait_for_timeout(800)
+            # Open Create -> Upload videos dialog (or direct dashboard Upload button)
+            step = "opening_upload_dialog"
+            direct_upload = page.locator("#upload-icon, ytcp-button#upload-icon").first
+            if direct_upload.is_visible(timeout=4000):
+                direct_upload.click()
+                page.wait_for_timeout(1200)
+            else:
+                create_btn = page.locator(
+                    "#create-icon, ytcp-button#create-icon, button[aria-label='Create'], "
+                    "button[aria-label*='Create' i], ytcp-button:has-text('Create')"
+                ).first
+                create_btn.wait_for(state="visible", timeout=20000)
+                create_btn.click(timeout=15000)
+                page.wait_for_timeout(1000)
 
-            upload_item = page.locator("tp-yt-paper-item#text-item-0, tp-yt-paper-item:has-text('Upload videos')").first
-            upload_item.click(timeout=15000)
-            page.wait_for_timeout(1200)
+                upload_item = page.locator(
+                    "tp-yt-paper-item#text-item-0, tp-yt-paper-item:has-text('Upload videos'), "
+                    "tp-yt-paper-item:has-text('Upload video')"
+                ).first
+                upload_item.wait_for(state="visible", timeout=15000)
+                upload_item.click(timeout=15000)
+                page.wait_for_timeout(1200)
 
             # Attach MP4 file
-            file_input = page.locator("input[type='file']").first
-            file_input.set_input_files(str(mp4_path.resolve()), timeout=20000)
+            step = "attaching_mp4"
+            file_input = page.locator(
+                "input[type='file'][name='Filedata'], ytcp-uploads-file-picker input[type='file'], input[type='file']"
+            ).first
+            file_input.wait_for(state="attached", timeout=20000)
+            file_input.set_input_files(str(mp4_path.resolve()), timeout=30000)
             page.wait_for_timeout(4000)
 
-            # Fill title & description
-            title_box = page.locator("#title-textarea #textbox, div#textbox[aria-label*='title' i]").first
-            title_box.wait_for(state="visible", timeout=25000)
-            title_box.click()
-            page.keyboard.press("Control+A")
-            page.keyboard.press("Meta+A")
-            page.keyboard.type(title)
+            # Fill title & description (emoji/newline safe)
+            step = "filling_metadata"
+            title_box = page.locator(
+                "#title-textarea #textbox, div#textbox[aria-label*='Add a title' i], div#textbox[aria-label*='title' i]"
+            ).first
+            title_box.wait_for(state="visible", timeout=30000)
+            _replace_field_text(page, title_box, title)
 
             if description:
-                desc_box = page.locator("#description-textarea #textbox, div#textbox[aria-label*='tell viewers' i]").first
+                desc_box = page.locator(
+                    "#description-textarea #textbox, div#textbox[aria-label*='tell viewers' i], "
+                    "div#textbox[aria-label*='description' i]"
+                ).first
                 if desc_box.is_visible(timeout=5000):
-                    desc_box.click()
-                    page.keyboard.press("Control+A")
-                    page.keyboard.press("Meta+A")
-                    page.keyboard.type(description)
+                    _replace_field_text(page, desc_box, description)
 
             # Select "No, it's not made for kids"
-            not_kids = page.locator("tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']").first
+            step = "audience_selection"
+            not_kids = page.locator(
+                "tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']"
+            ).first
             if not_kids.is_visible(timeout=8000):
                 not_kids.click()
+                page.wait_for_timeout(400)
 
-            # Step through Next -> Next -> Next to Visibility
+            # Step through Details -> Elements -> Checks -> Visibility (stop as soon as Visibility appears)
+            step = "advancing_to_visibility"
             next_btn = page.locator("#next-button").first
-            for _ in range(3):
-                if next_btn.is_visible(timeout=6000):
+            vis_marker = page.locator(
+                "tp-yt-paper-radio-button[name='PUBLIC'], #schedule-radio-button, tp-yt-paper-radio-button[name='PRIVATE']"
+            ).first
+            for _ in range(5):
+                if vis_marker.is_visible(timeout=1200):
+                    break
+                if _wait_for_button_enabled(page, next_btn, timeout_sec=15):
                     next_btn.click()
-                    page.wait_for_timeout(1000)
+                    page.wait_for_timeout(1200)
+                else:
+                    break
 
-            # Visibility selection: native YouTube Studio Schedule (works even if laptop is off!)
-            # vs immediate Private / Unlisted / Public
+            # Visibility selection: native YouTube Studio Schedule vs immediate visibility
+            step = "setting_visibility"
             scheduled_label: Optional[str] = None
             if publish_at:
                 scheduled_label = _apply_youtube_studio_schedule(page, publish_at)
@@ -467,26 +585,53 @@ def _upload_youtube_sync(
                 vis_map = {"private": "PRIVATE", "unlisted": "UNLISTED", "public": "PUBLIC"}
                 radio_name = vis_map.get(privacy, "PUBLIC")
                 vis_radio = page.locator(f"tp-yt-paper-radio-button[name='{radio_name}']").first
-                if vis_radio.is_visible(timeout=8000):
-                    vis_radio.click()
-                    page.wait_for_timeout(600)
+                vis_radio.wait_for(state="visible", timeout=15000)
+                vis_radio.click()
+                page.wait_for_timeout(600)
 
             # Capture Short URL if shown in the dialog
             result_url = None
             try:
-                link_el = page.locator("a.ytcp-video-info[href*='youtu']").first
+                link_el = page.locator("a.ytcp-video-info[href*='youtu'], a[href*='youtube.com/shorts/']").first
                 if link_el.is_visible(timeout=3000):
                     result_url = link_el.get_attribute("href")
             except Exception:
                 pass
 
-            # Wait for video bytes to finish uploading so shutting off the laptop won't cancel it
+            # Wait for video bytes to finish uploading before clicking Publish/Schedule
+            step = "waiting_for_upload_bytes"
             _wait_for_youtube_upload_complete(page, timeout_sec=300)
 
+            step = "clicking_publish"
             done_btn = page.locator("#done-button").first
-            done_btn.wait_for(state="visible", timeout=20000)
+            if not _wait_for_button_enabled(page, done_btn, timeout_sec=30):
+                raise RuntimeError("Publish/Schedule button stayed disabled (upload/checks may still be blocked).")
             done_btn.click()
-            page.wait_for_timeout(5000)
+
+            # Wait for confirmation dialog ("Video published" / "Video scheduled")
+            step = "waiting_confirmation"
+            confirmed = False
+            for _ in range(15):
+                try:
+                    if page.locator(
+                        "ytcp-video-share-dialog, text=/Video (published|scheduled)|Share a link/i"
+                    ).first.is_visible(timeout=1000):
+                        confirmed = True
+                        break
+                except Exception:
+                    pass
+                page.wait_for_timeout(1500)
+
+            if not confirmed:
+                shot = _save_error_screenshot(page, "youtube")
+                return {
+                    "status": "error",
+                    "message": (
+                        "YouTube Publish was clicked, but confirmation did not appear. "
+                        "Check YouTube Studio before retrying."
+                        + (f" (Screenshot saved: {shot})" if shot else "")
+                    ),
+                }
 
             return {
                 "status": "published",
@@ -502,9 +647,13 @@ def _upload_youtube_sync(
                 ),
             }
         except Exception as exc:
+            shot = _save_error_screenshot(page, "youtube") if page else None
             return {
                 "status": "error",
-                "message": f"YouTube browser upload failed: {str(exc)[:320]}",
+                "message": (
+                    f"YouTube upload failed at step '{step}': {str(exc)[:280]}"
+                    + (f" (Screenshot: {shot})" if shot else "")
+                ),
             }
         finally:
             try:
@@ -520,49 +669,87 @@ def _upload_instagram_sync(mp4_path: Path, clip: ClipSegment) -> dict:
     pdir = _profile_dir("instagram")
     if not pdir.exists():
         return {"status": "not_configured", "message": "Instagram not connected. Click 'Connect Instagram' first."}
+    if not mp4_path.exists():
+        return {"status": "error", "message": f"Rendered video not found: {mp4_path}"}
 
     from playwright.sync_api import sync_playwright
 
     caption = (clip.copy_pack.instagram_caption or "").strip()[:2200]
+    step = "starting_browser"
 
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=str(pdir),
-            headless=True,
-            viewport={"width": 1280, "height": 900},
-            args=["--disable-blink-features=AutomationControlled", "--no-first-run"],
-        )
+        context = _launch_upload_context(p, pdir, width=1280, height=900)
+        page = None
         try:
             page = context.pages[0] if context.pages else context.new_page()
+            step = "opening_instagram"
             page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(3500)
 
-            if "accounts/login" in (page.url or "").lower():
+            cur_url = (page.url or "").lower()
+            if "accounts/login" in cur_url or "challenge" in cur_url:
                 _update_platform_meta("instagram", connected=False, error="Session expired — reconnect Instagram.")
                 return {
                     "status": "error",
-                    "message": "Your Instagram session expired. Click 'Connect Instagram' to sign in again.",
+                    "message": "Your Instagram session expired or needs verification. Click 'Connect Instagram' to sign in again.",
                 }
 
-            # Click "Create" button in left sidebar
+            # Dismiss common "Turn on Notifications" / "Save Info" dialogs
+            for label in ("Not Now", "Not now"):
+                try:
+                    btn = page.locator(f"button:has-text('{label}')").first
+                    if btn.is_visible(timeout=1500):
+                        btn.click()
+                        page.wait_for_timeout(500)
+                except Exception:
+                    pass
+
+            # Click "Create" nav link (click parent link/button, NOT the inner <svg>)
+            step = "clicking_create"
             create_btn = page.locator(
-                "svg[aria-label='New post'], span:text-is('Create'), a:has-text('Create')"
+                "a:has(svg[aria-label='New post']), div[role='button']:has(svg[aria-label='New post']), "
+                "a:has(svg[aria-label='Create']), div[role='button']:has(svg[aria-label='Create']), "
+                "span:text-is('Create'), a:has-text('Create')"
             ).first
-            create_btn.click(timeout=20000)
+            create_btn.wait_for(state="visible", timeout=20000)
+            create_btn.click(timeout=15000)
             page.wait_for_timeout(1200)
 
-            # Some layouts show a submenu ("Post")
-            post_option = page.locator("span:text-is('Post')").first
+            # Some layouts show a submenu ("Post" / "Create post")
+            post_option = page.locator(
+                "a:has-text('Post'), div[role='menuitem']:has-text('Post'), span:text-is('Post')"
+            ).first
             try:
                 if post_option.is_visible(timeout=2000):
                     post_option.click()
-                    page.wait_for_timeout(800)
+                    page.wait_for_timeout(1000)
             except Exception:
                 pass
 
-            # Attach MP4 file
-            file_input = page.locator("input[type='file']").first
-            file_input.set_input_files(str(mp4_path.resolve()), timeout=20000)
+            # Attach MP4 file (handle either direct input[type=file] or 'Select from computer' file chooser)
+            step = "attaching_mp4"
+            dialog = page.locator("div[role='dialog']").first
+            file_input = dialog.locator("input[type='file']").first
+            attached = False
+            try:
+                if file_input.count() > 0:
+                    file_input.set_input_files(str(mp4_path.resolve()), timeout=20000)
+                    attached = True
+            except Exception:
+                attached = False
+
+            if not attached:
+                select_btn = page.locator("button:has-text('Select from computer'), button:has-text('Select From Computer')").first
+                if select_btn.is_visible(timeout=8000):
+                    with page.expect_file_chooser(timeout=15000) as fc_info:
+                        select_btn.click()
+                    fc_info.value.set_files(str(mp4_path.resolve()))
+                    attached = True
+                else:
+                    fallback_input = page.locator("input[type='file']").first
+                    fallback_input.set_input_files(str(mp4_path.resolve()), timeout=20000)
+                    attached = True
+
             page.wait_for_timeout(3500)
 
             # Dismiss optional "Video posts are now shared as reels" popup
@@ -574,43 +761,92 @@ def _upload_instagram_sync(mp4_path: Path, clip: ClipSegment) -> dict:
             except Exception:
                 pass
 
-            # Click Next (Crop -> Filter/Cover -> Caption)
-            for _ in range(2):
-                next_btn = page.locator("div[role='button']:text-is('Next'), button:text-is('Next')").first
-                next_btn.wait_for(state="visible", timeout=20000)
-                next_btn.click()
-                page.wait_for_timeout(1500)
-
-            # Enter caption
-            if caption:
-                cap_box = page.locator(
-                    "div[aria-label='Write a caption...'], textarea[aria-label='Write a caption...']"
+            # Keep vertical 9:16 crop (avoid cropping Reels into 1:1 squares)
+            step = "setting_aspect_ratio"
+            try:
+                crop_btn = page.locator(
+                    "button:has(svg[aria-label='Select crop']), div[role='button']:has(svg[aria-label='Select crop'])"
                 ).first
-                if cap_box.is_visible(timeout=10000):
-                    cap_box.click()
-                    page.keyboard.type(caption)
+                if crop_btn.is_visible(timeout=2500):
+                    crop_btn.click()
                     page.wait_for_timeout(500)
+                    ratio_opt = page.locator(
+                        "div[role='button']:has-text('9:16'), span:text-is('9:16'), "
+                        "div[role='button']:has-text('Original'), span:text-is('Original')"
+                    ).first
+                    if ratio_opt.is_visible(timeout=2000):
+                        ratio_opt.click()
+                        page.wait_for_timeout(500)
+            except Exception:
+                pass
+
+            # Advance through Crop -> Edit/Cover -> Caption (stop when caption box appears)
+            step = "advancing_to_caption"
+            cap_box = page.locator(
+                "div[role='dialog'] div[aria-label='Write a caption...'], "
+                "div[role='dialog'] textarea[aria-label='Write a caption...'], "
+                "div[aria-label='Write a caption...'], textarea[aria-label='Write a caption...']"
+            ).first
+            for _ in range(3):
+                if cap_box.is_visible(timeout=1500):
+                    break
+                next_btn = page.locator(
+                    "div[role='dialog'] div[role='button']:text-is('Next'), "
+                    "div[role='dialog'] button:text-is('Next'), "
+                    "div[role='button']:text-is('Next'), button:text-is('Next')"
+                ).first
+                if _wait_for_button_enabled(page, next_btn, timeout_sec=20):
+                    next_btn.click()
+                    page.wait_for_timeout(1500)
+                else:
+                    break
+
+            # Enter caption (emoji/newline safe)
+            step = "filling_caption"
+            if caption and cap_box.is_visible(timeout=10000):
+                _replace_field_text(page, cap_box, caption)
 
             # Click Share
-            share_btn = page.locator("div[role='button']:text-is('Share'), button:text-is('Share')").first
-            share_btn.wait_for(state="visible", timeout=15000)
+            step = "clicking_share"
+            share_btn = page.locator(
+                "div[role='dialog'] div[role='button']:text-is('Share'), "
+                "div[role='dialog'] button:text-is('Share'), "
+                "div[role='button']:text-is('Share'), button:text-is('Share')"
+            ).first
+            if not _wait_for_button_enabled(page, share_btn, timeout_sec=20):
+                raise RuntimeError("Instagram Share button not found or stayed disabled.")
             share_btn.click()
 
-            # Wait for confirmation dialog ("Your reel has been shared")
+            # Wait up to 3 minutes for Reel upload/processing confirmation
+            step = "waiting_confirmation"
             shared = False
-            for _ in range(30):
+            for _ in range(90):
                 try:
-                    if page.locator("text=/has been shared|Reel shared/i").first.is_visible(timeout=1000):
+                    if page.locator("text=/has been shared|Reel shared|Post shared|Your reel/i").first.is_visible(timeout=1000):
                         shared = True
                         break
+                    if page.locator("text=/couldn't be shared|try again|something went wrong/i").first.is_visible(timeout=500):
+                        shot = _save_error_screenshot(page, "instagram")
+                        return {
+                            "status": "error",
+                            "message": (
+                                "Instagram rejected the upload (check file format/size or account restrictions)."
+                                + (f" (Screenshot: {shot})" if shot else "")
+                            ),
+                        }
                 except Exception:
                     pass
                 page.wait_for_timeout(2000)
 
             if not shared:
+                shot = _save_error_screenshot(page, "instagram")
                 return {
                     "status": "error",
-                    "message": "Instagram upload started, but confirmation timed out. Check your profile before retrying.",
+                    "message": (
+                        "Instagram upload started, but confirmation timed out after 3 minutes. "
+                        "Check your profile before retrying."
+                        + (f" (Screenshot: {shot})" if shot else "")
+                    ),
                 }
 
             return {
@@ -621,15 +857,20 @@ def _upload_instagram_sync(mp4_path: Path, clip: ClipSegment) -> dict:
                 "message": "Published directly to Instagram Reels via your connected account!",
             }
         except Exception as exc:
+            shot = _save_error_screenshot(page, "instagram") if page else None
             return {
                 "status": "error",
-                "message": f"Instagram browser upload failed: {str(exc)[:320]}",
+                "message": (
+                    f"Instagram upload failed at step '{step}': {str(exc)[:280]}"
+                    + (f" (Screenshot: {shot})" if shot else "")
+                ),
             }
         finally:
             try:
                 context.close()
             except Exception:
                 pass
+
 
 
 async def upload_to_youtube_via_browser(
