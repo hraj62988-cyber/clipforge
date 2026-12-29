@@ -321,7 +321,7 @@ def parse_style_prompt(prompt: str, preset_id: Optional[str] = None) -> Subtitle
         base.animation = "pop"
 
     # Words per line
-    wpl_match = re.search(r"(\d)\s*words?\s*(?:per\s*line|at\s*a\s*time|max)?", text)
+    wpl_match = re.search(r"(\d+)\s*words?\s*(?:per\s*line|at\s*a\s*time|max)?", text)
     if wpl_match:
         base.words_per_line = max(1, min(7, int(wpl_match.group(1))))
     elif "single word" in text or "one word" in text:

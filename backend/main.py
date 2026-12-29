@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import io
 import json
 import os
@@ -101,7 +102,8 @@ def _save_project(state: ProjectState) -> None:
 
 
 def _load_project(project_id: str) -> ProjectState:
-    p = _project_json_path(project_id)
+    pid = _safe_project_id(project_id)
+    p = _project_json_path(pid)
     if not p.exists():
         raise HTTPException(status_code=404, detail="Project not found")
     return ProjectState.model_validate_json(p.read_text(encoding="utf-8"))
@@ -186,7 +188,10 @@ async def ingest_demo() -> ProjectState:
     source_mp4 = PROJECTS_DIR / project_id / "source.mp4"
 
     if existing_json.exists() and source_mp4.exists():
-        return _load_project(project_id)
+        try:
+            return _load_project(project_id)
+        except Exception:
+            pass
 
     source = generate_demo_stream(project_id)
     clips = await detect_highlights(source, clip_count=None, layout="split")
@@ -662,7 +667,14 @@ def download_clip_asset(project_id: str, clip_id: str, fmt: str) -> Response:
     if fmt == "mp4":
         path = out_dir / f"{clip_id}_9x16.mp4"
         if not path.exists():
-            render_vertical_clip(clip, state.source)
+            try:
+                result = render_vertical_clip(clip, state.source)
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"Failed to render clip: {exc}")
+            clip.rendered_url = result["rendered_url"]
+            clip.rendered_size_mb = result["rendered_size_mb"]
+            clip.last_rendered_at = result["last_rendered_at"]
+            _save_project(state)
         return FileResponse(path, media_type="video/mp4", filename=f"{clip_id}_shorts_reels.mp4")
 
     if fmt == "srt":
@@ -786,7 +798,7 @@ def youtube_oauth_start(request: Request) -> RedirectResponse:
 async def youtube_oauth_callback(request: Request, code: Optional[str] = None, error: Optional[str] = None) -> HTMLResponse:
     if error:
         return HTMLResponse(
-            f"<h3>YouTube connection cancelled</h3><p>{error}</p><a href='/'>Back to ClipForge</a>",
+            f"<h3>YouTube connection cancelled</h3><p>{html.escape(error)}</p><a href='/'>Back to ClipForge</a>",
             status_code=400,
         )
     if not code:
@@ -823,7 +835,7 @@ async def youtube_oauth_callback(request: Request, code: Optional[str] = None, e
         )
     except Exception as exc:
         return HTMLResponse(
-            f"<h3>YouTube OAuth Error</h3><p>{exc}</p><a href='/'>Back to ClipForge</a>",
+            f"<h3>YouTube OAuth Error</h3><p>{html.escape(str(exc))}</p><a href='/'>Back to ClipForge</a>",
             status_code=500,
         )
 

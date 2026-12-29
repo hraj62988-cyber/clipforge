@@ -103,4 +103,4 @@ def update_env_values(updates: dict[str, str]) -> None:
             os.environ.pop(key, None)
 
     lines = [f"{k}={v}" for k, v in existing.items()]
-    ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(ENV_PATH, "\n".join(lines) + "\n", encoding="utf-8")

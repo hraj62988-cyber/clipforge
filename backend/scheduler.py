@@ -10,12 +10,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-from .config import EXPORTS_DIR, PROJECTS_DIR, SCHEDULE_QUEUE_PATH
+from .config import EXPORTS_DIR, PROJECTS_DIR, SCHEDULE_QUEUE_PATH, atomic_write_text
 from .copywriter import generate_viral_copy
 from .models import ClipSegment, ProjectState, ScheduleCreateRequest, ScheduledPost
 from .browser_connector import is_browser_connected
 from .publisher import has_official_youtube_api, publish_to_instagram, publish_to_youtube
 from .renderer import render_vertical_clip
+from .storage import save_project_atomic
 
 _QUEUE_LOCK = threading.RLock()
 _SCHEDULER_TASK: Optional[asyncio.Task] = None
@@ -62,8 +63,8 @@ def _load_queue() -> list[ScheduledPost]:
 
 def _save_queue(items: list[ScheduledPost]) -> None:
     with _QUEUE_LOCK:
-        SCHEDULE_QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SCHEDULE_QUEUE_PATH.write_text(
+        atomic_write_text(
+            SCHEDULE_QUEUE_PATH,
             json.dumps([item.model_dump() for item in items], indent=2),
             encoding="utf-8",
         )
@@ -83,9 +84,7 @@ def _load_project_state(project_id: str) -> ProjectState:
 
 
 def _save_project_state(state: ProjectState) -> None:
-    p = PROJECTS_DIR / state.source.project_id / "project.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+    save_project_atomic(state)
 
 
 def _find_clip(state: ProjectState, clip_id: str) -> Optional[ClipSegment]:
@@ -126,41 +125,43 @@ async def enqueue_posts(req: ScheduleCreateRequest) -> list[ScheduledPost]:
     now_iso = _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
     created: list[ScheduledPost] = []
 
+    for cid in req.clip_ids:
+        clip = _find_clip(state, cid)
+        if not clip:
+            continue
+        if req.auto_generate_copy:
+            clip.copy_pack = await generate_viral_copy(
+                streamer_name=state.source.streamer_name,
+                category=clip.category,
+                transcript=clip.transcript,
+                source_title=state.source.title,
+                tone=clip.copy_pack.tone,
+                language=state.source.detected_language,
+            )
+        sched_iso = times[cid]
+        for platform in req.platforms:
+            post = ScheduledPost(
+                id=f"job_{uuid.uuid4().hex[:8]}",
+                project_id=req.project_id,
+                clip_id=clip.id,
+                clip_title=clip.title,
+                platform=platform,
+                scheduled_at=sched_iso,
+                privacy=req.privacy,
+                use_native_yt_schedule=(platform == "youtube" and req.use_native_yt_schedule),
+                public_video_url=req.public_video_url,
+                status="scheduled",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+            created.append(post)
+
+    if req.auto_generate_copy:
+        _save_project_state(state)
+
     with _QUEUE_LOCK:
         queue = _load_queue()
-        for cid in req.clip_ids:
-            clip = _find_clip(state, cid)
-            if not clip:
-                continue
-            if req.auto_generate_copy:
-                clip.copy_pack = await generate_viral_copy(
-                    streamer_name=state.source.streamer_name,
-                    category=clip.category,
-                    transcript=clip.transcript,
-                    source_title=state.source.title,
-                    tone=clip.copy_pack.tone,
-                    language=state.source.detected_language,
-                )
-            sched_iso = times[cid]
-            for platform in req.platforms:
-                post = ScheduledPost(
-                    id=f"job_{uuid.uuid4().hex[:8]}",
-                    project_id=req.project_id,
-                    clip_id=clip.id,
-                    clip_title=clip.title,
-                    platform=platform,
-                    scheduled_at=sched_iso,
-                    privacy=req.privacy,
-                    use_native_yt_schedule=(platform == "youtube" and req.use_native_yt_schedule),
-                    public_video_url=req.public_video_url,
-                    status="scheduled",
-                    created_at=now_iso,
-                    updated_at=now_iso,
-                )
-                queue.append(post)
-                created.append(post)
-        if req.auto_generate_copy:
-            _save_project_state(state)
+        queue.extend(created)
         _save_queue(queue)
 
     # For YouTube native scheduling on future timestamps (works with BOTH official API and

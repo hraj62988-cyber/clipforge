@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
-from .config import DATA_DIR
+from .config import DATA_DIR, atomic_write_text
 from .models import ClipSegment
 
 Platform = Literal["youtube", "instagram"]
@@ -61,7 +61,7 @@ def _load_meta() -> dict:
 def _save_meta(meta: dict) -> None:
     with _LOCK:
         BROWSER_SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        META_FILE.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        atomic_write_text(META_FILE, json.dumps(meta, indent=2), encoding="utf-8")
 
 
 def _update_platform_meta(platform: Platform, **fields) -> None:

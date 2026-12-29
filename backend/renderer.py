@@ -64,7 +64,7 @@ def _layout_filter_chain(layout: str, in_label: str, out_label: str, uid: str) -
         return (
             f"[{in_label}]split=2[{cam}][{game}];"
             f"[{cam}]crop=iw*0.36:ih*0.42:iw*0.64:0,scale=1080:680:force_original_aspect_ratio=increase,crop=1080:680[{top}];"
-            f"[{game}]crop=ih*0.87:ih:(iw-ih*0.87)/2:0,scale=1080:1240:force_original_aspect_ratio=increase,crop=1080:1240[{bot}];"
+            f"[{game}]crop=min(iw\\,ih*0.87):ih:(iw-min(iw\\,ih*0.87))/2:0,scale=1080:1240:force_original_aspect_ratio=increase,crop=1080:1240[{bot}];"
             f"[{top}][{bot}]vstack=inputs=2,"
             f"drawbox=x=0:y=676:w=1080:h=8:color=#0f172a@0.95:t=fill[{out_label}]"
         )

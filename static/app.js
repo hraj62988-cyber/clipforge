@@ -134,6 +134,7 @@
       initScheduleDefaultTime();
       loadSchedule();
       refreshAccountStatuses();
+      refreshWhisperStatus();
       startPreviewLoop();
     } catch (err) {
       toast(`Startup error: ${err.message}`);
@@ -370,17 +371,17 @@
       card.innerHTML = `
         <div class="clip-card-head">
           <div style="display:flex;align-items:center;gap:6px;">
-            <input type="checkbox" class="clip-select-chk" data-clip-id="${clip.id}" ${checked} aria-label="Select clip for scheduling" />
-            <span class="clip-cat">${clip.category}</span>
+            <input type="checkbox" class="clip-select-chk" data-clip-id="${escapeHtml(clip.id)}" ${checked} aria-label="Select clip for scheduling" />
+            <span class="clip-cat">${escapeHtml(clip.category)}</span>
           </div>
           <span class="clip-score ${clip.virality_score < 82 ? "mid" : ""}">VIRAL ${clip.virality_score}</span>
         </div>
-        <div class="clip-title">${clip.title}</div>
+        <div class="clip-title">${escapeHtml(clip.title)}</div>
         <div class="clip-meta-row">
           <span>${fmtTime(clip.start)} → ${fmtTime(clip.end)}</span>
           <span>${clip.duration.toFixed(1)}s${hookTag}</span>
         </div>
-        <div class="clip-reason">${clip.reason}</div>
+        <div class="clip-reason">${escapeHtml(clip.reason)}</div>
       `;
       const chk = card.querySelector(".clip-select-chk");
       chk.addEventListener("click", (ev) => {
@@ -390,6 +391,12 @@
         updateSelectionLabels();
       });
       card.addEventListener("click", () => selectClip(clip.id, true));
+      card.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          selectClip(clip.id, true);
+        }
+      });
       wrap.appendChild(card);
     });
     updateSelectionLabels();
@@ -587,10 +594,10 @@
       btn.className = "preset-card";
       btn.dataset.presetId = p.id;
       btn.innerHTML = `
-        <div class="preset-swatch" style="font-family:'${p.style.font_family}', sans-serif; color:${p.style.primary_color}; text-shadow:0 2px 4px rgba(0,0,0,.9);">
-          GO <span style="color:${p.style.accent_color};">VIRAL</span>
+        <div class="preset-swatch" style="font-family:'${escapeHtml(p.style.font_family)}', sans-serif; color:${escapeHtml(p.style.primary_color)}; text-shadow:0 2px 4px rgba(0,0,0,.9);">
+          GO <span style="color:${escapeHtml(p.style.accent_color)};">VIRAL</span>
         </div>
-        <div class="preset-name">${p.name}</div>
+        <div class="preset-name">${escapeHtml(p.name)}</div>
       `;
       btn.addEventListener("click", () => applyStylePrompt(p.style.style_prompt, p.id));
       grid.appendChild(btn);
@@ -633,10 +640,10 @@
       const platTag = chk.platform === "both" ? "YT + IG" : chk.platform === "youtube" ? "YouTube" : "Instagram";
       item.innerHTML = `
         <div class="comp-item-top">
-          <span class="comp-label">${chk.label}</span>
-          <span class="status-badge ${chk.status === "pass" ? "" : chk.status}">${badgeLabel}</span>
+          <span class="comp-label">${escapeHtml(chk.label)}</span>
+          <span class="status-badge ${chk.status === "pass" ? "" : escapeHtml(chk.status)}">${badgeLabel}</span>
         </div>
-        <div class="comp-detail">${platTag} · ${chk.detail}</div>
+        <div class="comp-detail">${platTag} · ${escapeHtml(chk.detail)}</div>
       `;
       list.appendChild(item);
     });
@@ -843,7 +850,7 @@
             : "cap-word"
           : "cap-word";
         const color = isActive ? st.accent_color : st.primary_color;
-        return `<span class="${cls}" style="color:${color};">${text}</span>`;
+        return `<span class="${cls}" style="color:${escapeHtml(color)};">${escapeHtml(text)}</span>`;
       })
       .join(" ");
   }
@@ -1060,6 +1067,10 @@
       $("transcript-editor").value = res.clip.transcript || "";
       state.lastChunkKey = "";
       const m = res.meta || {};
+      if (m.detected_language) {
+        const langBadge = $("detected-lang-badge");
+        if (langBadge) langBadge.textContent = `Auto: ${String(m.detected_language).toUpperCase()}`;
+      }
       if (statusEl) {
         statusEl.textContent = `Done! ${m.word_count || 0} words · lang: ${m.detected_language || "auto"} · ${m.elapsed_sec || 0}s (non-overlapping)`;
       }
@@ -1098,6 +1109,10 @@
       state.project = res.project;
       const cur = activeClip();
       if (cur) $("transcript-editor").value = cur.transcript || "";
+      const langBadge = $("detected-lang-badge");
+      if (langBadge && res.project?.source?.detected_language) {
+        langBadge.textContent = `Auto: ${String(res.project.source.detected_language).toUpperCase()}`;
+      }
       state.lastChunkKey = "";
       renderClipsList();
       if (statusEl) {
@@ -1121,6 +1136,8 @@
     document.querySelectorAll(".tab-pane").forEach((p) => {
       p.classList.toggle("active", p.id === `pane-${tabName}`);
     });
+    const body = document.querySelector(".inspector-body");
+    if (body) body.scrollTop = 0;
   }
 
   /* ── Events ───────────────────────────────────────────────── */
@@ -1311,7 +1328,9 @@
     $("btn-pub-yt").addEventListener("click", async () => {
       const clip = activeClip();
       if (!clip) return;
+      const btn = $("btn-pub-yt");
       const fb = $("publish-feedback");
+      btn.disabled = true;
       fb.className = "publish-feedback";
       fb.textContent = "Checking YouTube Shorts API...";
       try {
@@ -1325,12 +1344,16 @@
       } catch (err) {
         fb.className = "publish-feedback error";
         fb.textContent = err.message;
+      } finally {
+        btn.disabled = false;
       }
     });
     $("btn-pub-ig").addEventListener("click", async () => {
       const clip = activeClip();
       if (!clip) return;
+      const btn = $("btn-pub-ig");
       const fb = $("publish-feedback");
+      btn.disabled = true;
       fb.className = "publish-feedback";
       fb.textContent = "Checking Instagram Graph API...";
       try {
@@ -1347,6 +1370,8 @@
       } catch (err) {
         fb.className = "publish-feedback error";
         fb.textContent = err.message;
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -1479,6 +1504,7 @@
 
     // Ingest Upload
     $("btn-ingest-upload").addEventListener("click", async () => {
+      const btn = $("btn-ingest-upload");
       const file = $("ingest-file-input").files[0];
       const status = $("ingest-status");
       if (!file) {
@@ -1486,6 +1512,7 @@
         status.textContent = "Select a local video file first.";
         return;
       }
+      btn.disabled = true;
       status.className = "ingest-status";
       status.textContent = "Uploading video & auto-detecting all viral clips...";
       const fd = new FormData();
@@ -1501,6 +1528,8 @@
       } catch (err) {
         status.className = "ingest-status error";
         status.textContent = err.message;
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -1603,7 +1632,7 @@
     });
 
     // Quick Connect & Disconnect handlers (no Client ID / Secret needed)
-    let _qcPollTimer = null;
+    const _qcPollTimers = {};
     const startBrowserConnect = async (platform) => {
       const label = platform === "youtube" ? "YouTube" : "Instagram";
       try {
@@ -1615,21 +1644,21 @@
         }
         toast(`Browser window opened — sign in to ${label} once to connect!`, "ok");
         refreshAccountStatuses();
-        if (_qcPollTimer) clearInterval(_qcPollTimer);
+        if (_qcPollTimers[platform]) clearInterval(_qcPollTimers[platform]);
         let polls = 0;
-        _qcPollTimer = setInterval(async () => {
+        _qcPollTimers[platform] = setInterval(async () => {
           polls += 1;
           await refreshAccountStatuses();
           try {
             const st = await api("/api/accounts/browser/status");
             const plat = st[platform] || {};
             if (plat.connected) {
-              clearInterval(_qcPollTimer);
-              _qcPollTimer = null;
+              clearInterval(_qcPollTimers[platform]);
+              delete _qcPollTimers[platform];
               toast(`${label} connected (${plat.name || "Ready"})!`, "ok");
             } else if (!plat.connecting || polls > 120) {
-              clearInterval(_qcPollTimer);
-              _qcPollTimer = null;
+              clearInterval(_qcPollTimers[platform]);
+              delete _qcPollTimers[platform];
               if (plat.error) toast(plat.error);
             }
           } catch (_) {}
@@ -1924,15 +1953,15 @@
       const platLabel = item.platform === "youtube" ? "YT Shorts" : "IG Reels";
       card.innerHTML = `
         <div class="sched-item-top">
-          <strong>${platLabel} · ${item.clip_title || item.clip_id}</strong>
-          <span class="status-badge ${badgeCls}">${item.status}</span>
+          <strong>${platLabel} · ${escapeHtml(item.clip_title || item.clip_id)}</strong>
+          <span class="status-badge ${badgeCls}">${escapeHtml(item.status)}</span>
         </div>
-        <div class="muted-xs">${when}${item.use_native_yt_schedule && item.platform === "youtube" ? " (YT native)" : ""}</div>
-        ${item.error ? `<div class="muted-xs" style="color:#fecaca;margin-top:3px;">${item.error}</div>` : ""}
-        ${item.result_url ? `<a class="link-btn" href="${item.result_url}" target="_blank" rel="noopener">Open post ↗</a>` : ""}
+        <div class="muted-xs">${escapeHtml(when)}${item.use_native_yt_schedule && item.platform === "youtube" ? " (YT native)" : ""}</div>
+        ${item.error ? `<div class="muted-xs" style="color:#fecaca;margin-top:3px;">${escapeHtml(item.error)}</div>` : ""}
+        ${item.result_url ? `<a class="link-btn" href="${escapeHtml(item.result_url)}" target="_blank" rel="noopener">Open post ↗</a>` : ""}
         <div class="sched-actions">
-          ${item.status !== "published" && item.status !== "cancelled" ? `<button class="btn btn-xs btn-primary-subtle" data-retry="${item.id}" type="button">Upload Now</button>` : ""}
-          ${item.status === "scheduled" || item.status === "failed" ? `<button class="btn btn-xs btn-ghost" data-cancel="${item.id}" type="button">Cancel</button>` : ""}
+          ${item.status !== "published" && item.status !== "cancelled" ? `<button class="btn btn-xs btn-primary-subtle" data-retry="${escapeHtml(item.id)}" type="button">Upload Now</button>` : ""}
+          ${item.status === "scheduled" || item.status === "failed" ? `<button class="btn btn-xs btn-ghost" data-cancel="${escapeHtml(item.id)}" type="button">Cancel</button>` : ""}
         </div>
       `;
       card.querySelector("[data-retry]")?.addEventListener("click", async () => {
