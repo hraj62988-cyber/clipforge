@@ -147,6 +147,23 @@ def _extract_clip_audio_wav(source_path: Path, start: float, duration: float, ou
         raise RuntimeError(f"Could not extract audio for transcription: {err}")
 
 
+def _load_wav_as_float32(wav_path: Path):
+    """Read a 16kHz mono PCM16 WAV into a float32 NumPy array in [-1.0, 1.0].
+
+    Passing a NumPy array directly to faster-whisper bypasses PyAV's av.open(),
+    avoiding the `open() got an unexpected keyword argument 'metadata_errors'`
+    crash caused by older PyAV versions.
+    """
+    import wave
+    import numpy as np
+
+    with wave.open(str(wav_path), "rb") as wf:
+        raw_bytes = wf.readframes(wf.getnframes())
+    if not raw_bytes:
+        return np.zeros(0, dtype=np.float32)
+    return np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def transcribe_audio_slice(
     source_path: Path,
     start: float,
@@ -170,10 +187,18 @@ def transcribe_audio_slice(
     with tempfile.TemporaryDirectory(prefix="clipforge_whisper_") as tmpdir:
         wav_path = Path(tmpdir) / "slice.wav"
         _extract_clip_audio_wav(source_path, start, duration, wav_path)
+        audio_np = _load_wav_as_float32(wav_path)
+        if audio_np.size == 0:
+            return "", [], lang_arg or "en", {
+                "model_size": model_size or get_default_model(),
+                "detected_language": lang_arg or "en",
+                "word_count": 0,
+                "elapsed_sec": round(time.monotonic() - t0, 2),
+            }
 
         model, resolved_size = _get_whisper_model(model_size or get_default_model())
         segments, info = model.transcribe(
-            str(wav_path),
+            audio_np,
             language=lang_arg,
             word_timestamps=True,
             vad_filter=True,
