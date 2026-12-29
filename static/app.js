@@ -1610,10 +1610,15 @@
               const wMb = Number(job.whisper_total_mb) > 0 && Number(job.whisper_downloaded_mb) >= 1 && wPct < 100
                 ? ` (${Math.round(Number(job.whisper_downloaded_mb))}/${Math.round(Number(job.whisper_total_mb))} MB)`
                 : "";
-              const wLabel = job.whisper_phase === "ready" || job.whisper_phase === "done"
-                ? "ready"
-                : `${wPct}%${wMb}`;
-              cParts.push(`Whisper ${wModel} ${wLabel}`);
+              let wLabel = `${wPct}%${wMb}`;
+              if (job.whisper_phase === "ready" || job.whisper_phase === "done") {
+                wLabel = "ready";
+              } else if (job.whisper_phase === "installing" && job.whisper_message) {
+                wLabel = job.whisper_message;
+              } else if (job.whisper_phase === "error" && job.whisper_message) {
+                wLabel = `error: ${String(job.whisper_message).slice(0, 90)}`;
+              }
+              cParts.push(job.whisper_phase === "installing" ? wLabel : `Whisper ${wModel} ${wLabel}`);
             }
             captionsEl.textContent = cParts.join(" · ");
           }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import shutil
 import subprocess
@@ -77,8 +78,10 @@ def get_whisper_status() -> dict:
     }
 
 
-def install_whisper_runtime() -> dict:
-    """One-click install of faster-whisper (100% free & local) via pip with reduced disk cache."""
+def install_whisper_runtime(
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> dict:
+    """One-click install of faster-whisper (100% free & local) via pip with live progress."""
     if is_whisper_installed():
         return {"ok": True, "already_installed": True, **get_whisper_status()}
 
@@ -88,22 +91,76 @@ def install_whisper_runtime() -> dict:
         _INSTALL_STATE["installing"] = True
         _INSTALL_STATE["error"] = None
 
+    def _emit(msg: str, pct: float) -> None:
+        if progress_callback:
+            try:
+                progress_callback(msg, pct)
+            except Exception:
+                pass
+
+    proc: Optional[subprocess.Popen] = None
+    output_lines: list[str] = []
     try:
         cmd = [
             sys.executable, "-m", "pip", "install",
-            "--no-cache-dir", "--prefer-binary", "--upgrade", "faster-whisper",
+            "--prefer-binary", "--progress-bar", "off",
+            "faster-whisper",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        if res.returncode != 0:
-            err = (res.stderr or res.stdout or "pip install failed").strip()[-600:]
+        _emit("Installing faster-whisper (resolving packages)...", 2.0)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        t0 = time.monotonic()
+        pct = 2.0
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            output_lines.append(line)
+            if len(output_lines) > 40:
+                output_lines.pop(0)
+            low = line.lower()
+            if low.startswith("collecting "):
+                pct = min(6.0, pct + 0.3)
+                _emit(f"Installing Whisper: {line[:70]}", pct)
+            elif low.startswith("downloading "):
+                pct = min(8.5, pct + 0.5)
+                _emit(f"Installing Whisper: {line[:70]}", pct)
+            elif "installing collected packages" in low:
+                pct = 9.0
+                _emit("Installing Whisper: unpacking packages...", pct)
+            elif "successfully installed" in low:
+                pct = 10.0
+                _emit("Whisper installed! Starting model download...", pct)
+            if time.monotonic() - t0 > 300.0:
+                proc.kill()
+                raise TimeoutError("pip install timed out after 5 minutes")
+
+        returncode = proc.wait(timeout=30)
+        if returncode != 0:
+            err = "\n".join(output_lines)[-600:] or "pip install failed"
             with _INSTALL_LOCK:
                 _INSTALL_STATE["error"] = err
             return {"ok": False, "message": f"Failed to install faster-whisper: {err}", **get_whisper_status()}
+
+        importlib.invalidate_caches()
         return {"ok": True, "message": "Whisper installed! Ready for free local auto-captions.", **get_whisper_status()}
     except Exception as exc:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        tail = "\n".join(output_lines[-4:])
+        err_msg = f"{exc}" + (f" ({tail})" if tail else "")
         with _INSTALL_LOCK:
-            _INSTALL_STATE["error"] = str(exc)
-        return {"ok": False, "message": f"Whisper install error: {exc}", **get_whisper_status()}
+            _INSTALL_STATE["error"] = err_msg
+        return {"ok": False, "message": f"Whisper install error: {err_msg}", **get_whisper_status()}
     finally:
         with _INSTALL_LOCK:
             _INSTALL_STATE["installing"] = False
@@ -445,8 +502,13 @@ def prepare_whisper_model(
     try:
         if not is_whisper_installed():
             _report("installing", "Installing free local Whisper in parallel...")
-            _report_pct(5.0, 0.0, expected_mb)
-            res = install_whisper_runtime()
+            _report_pct(2.0, 0.0, expected_mb)
+
+            def _on_install_progress(msg: str, pct: float) -> None:
+                _report("installing", msg)
+                _report_pct(pct, 0.0, expected_mb)
+
+            res = install_whisper_runtime(progress_callback=_on_install_progress)
             if not res.get("ok") and not is_whisper_installed():
                 # If another thread was installing simultaneously, wait briefly for it
                 deadline = time.monotonic() + 180.0
