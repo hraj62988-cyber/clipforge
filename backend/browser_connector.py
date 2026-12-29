@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -466,6 +467,125 @@ def _wait_for_button_enabled(page, locator, timeout_sec: int = 30) -> bool:
     return False
 
 
+def _dismiss_youtube_studio_popups(page) -> None:
+    """Dismiss common non-blocking YouTube Studio welcome/info overlays if shown."""
+    dismiss_selectors = [
+        "ytcp-button#dismiss-button",
+        "tp-yt-paper-dialog ytcp-button:has-text('Got it')",
+        "tp-yt-paper-dialog ytcp-button:has-text('Dismiss')",
+        "tp-yt-paper-dialog ytcp-button:has-text('Close')",
+        "tp-yt-paper-dialog ytcp-button:has-text('Skip')",
+        "tp-yt-paper-dialog button[aria-label*='Close' i]",
+    ]
+    for sel in dismiss_selectors:
+        try:
+            btn = page.locator(sel).first
+            if btn.is_visible():
+                btn.click(timeout=2000)
+                page.wait_for_timeout(400)
+        except Exception:
+            pass
+
+
+def _open_youtube_upload_dialog(page) -> None:
+    """Open YouTube Studio's Upload Videos dialog using multiple resilient strategies."""
+    file_input_sel = (
+        "input[type='file'][name='Filedata'], "
+        "ytcp-uploads-file-picker input[type='file'], "
+        "input[type='file']"
+    )
+
+    def _has_file_input(timeout_ms: int = 1500) -> bool:
+        try:
+            page.locator(file_input_sel).first.wait_for(state="attached", timeout=timeout_ms)
+            return True
+        except Exception:
+            return False
+
+    if _has_file_input(1000):
+        return
+
+    _dismiss_youtube_studio_popups(page)
+
+    # Wait briefly for redirect from studio.youtube.com/ -> /channel/UC.../
+    channel_id = None
+    for _ in range(10):
+        cur = page.url or ""
+        low = cur.lower()
+        if "accounts.google.com" in low or "signin" in low:
+            raise RuntimeError("YouTube session expired (redirected to sign-in). Click 'Connect YouTube' again.")
+        if "consent.youtube.com" in low:
+            raise RuntimeError("YouTube is showing a consent screen. Open 'Connect YouTube' and accept it first.")
+        m = re.search(r"/channel/([^/?#]+)", cur)
+        if m:
+            channel_id = m.group(1)
+            break
+        page.wait_for_timeout(600)
+
+    # Strategy 1: Direct YouTube Studio upload URL (works regardless of Create button UI / language)
+    if channel_id:
+        upload_url = f"https://studio.youtube.com/channel/{channel_id}/videos/upload?d=ud"
+        try:
+            page.goto(upload_url, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(2500)
+            _dismiss_youtube_studio_popups(page)
+            if _has_file_input(8000):
+                return
+        except Exception:
+            pass
+
+    # Strategy 2: Direct Upload button on Studio dashboard / header
+    direct_upload_selectors = (
+        "#upload-icon, ytcp-button#upload-icon, ytcp-icon-button#upload-icon, "
+        "a#upload-icon, a[test-id='upload-icon-url'], "
+        "button[aria-label*='Upload videos' i], button[aria-label*='Upload video' i], "
+        "ytcp-button:has-text('Upload videos'), ytcp-button:has-text('Upload video')"
+    )
+    try:
+        direct_btn = page.locator(direct_upload_selectors).first
+        direct_btn.wait_for(state="visible", timeout=6000)
+        direct_btn.click(timeout=10000)
+        page.wait_for_timeout(1200)
+        if _has_file_input(6000):
+            return
+    except Exception:
+        pass
+
+    # Strategy 3: Create button -> Upload videos menu item (expanded selectors for newer Studio UI)
+    create_selectors = (
+        "#create-icon, ytcp-button#create-icon, "
+        "ytcp-button-shape button[aria-label*='Create' i], "
+        "button[aria-label='Create'], button[aria-label*='Create' i], "
+        "ytcp-button:has-text('Create'), button:has-text('Create')"
+    )
+    try:
+        _dismiss_youtube_studio_popups(page)
+        create_btn = page.locator(create_selectors).first
+        create_btn.wait_for(state="visible", timeout=15000)
+        create_btn.click(timeout=12000)
+        page.wait_for_timeout(1000)
+
+        upload_item = page.locator(
+            "tp-yt-paper-item#text-item-0, "
+            "tp-yt-paper-item:has-text('Upload videos'), "
+            "tp-yt-paper-item:has-text('Upload video'), "
+            "ytd-compact-link-renderer:has-text('Upload video')"
+        ).first
+        upload_item.wait_for(state="visible", timeout=15000)
+        upload_item.click(timeout=12000)
+        page.wait_for_timeout(1200)
+        if _has_file_input(8000):
+            return
+    except Exception as exc:
+        cur_url = page.url or "unknown"
+        raise RuntimeError(
+            f"Could not open YouTube Studio upload dialog on {cur_url}. "
+            f"Make sure your account has a YouTube channel created and is still signed in. ({exc})"
+        )
+
+    raise RuntimeError(f"Upload dialog opened on {page.url or 'unknown'}, but file picker was not found.")
+
+
 def _upload_youtube_sync(
     mp4_path: Path,
     clip: ClipSegment,
@@ -504,28 +624,9 @@ def _upload_youtube_sync(
                     "message": "Your YouTube session expired. Click 'Connect YouTube' to sign in again.",
                 }
 
-            # Open Create -> Upload videos dialog (or direct dashboard Upload button)
+            # Open Upload dialog (direct URL first, then dashboard/Create button fallbacks)
             step = "opening_upload_dialog"
-            direct_upload = page.locator("#upload-icon, ytcp-button#upload-icon").first
-            if direct_upload.is_visible(timeout=4000):
-                direct_upload.click()
-                page.wait_for_timeout(1200)
-            else:
-                create_btn = page.locator(
-                    "#create-icon, ytcp-button#create-icon, button[aria-label='Create'], "
-                    "button[aria-label*='Create' i], ytcp-button:has-text('Create')"
-                ).first
-                create_btn.wait_for(state="visible", timeout=20000)
-                create_btn.click(timeout=15000)
-                page.wait_for_timeout(1000)
-
-                upload_item = page.locator(
-                    "tp-yt-paper-item#text-item-0, tp-yt-paper-item:has-text('Upload videos'), "
-                    "tp-yt-paper-item:has-text('Upload video')"
-                ).first
-                upload_item.wait_for(state="visible", timeout=15000)
-                upload_item.click(timeout=15000)
-                page.wait_for_timeout(1200)
+            _open_youtube_upload_dialog(page)
 
             # Attach MP4 file
             step = "attaching_mp4"
