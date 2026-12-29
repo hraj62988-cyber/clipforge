@@ -124,6 +124,7 @@ async def detect_highlights(
     min_clip_sec: int = 14,
     max_clip_sec: int = 38,
     layout: LayoutMode = "split",
+    auto_transcribe: bool = True,
 ) -> list[ClipSegment]:
     """Detect all top non-overlapping highlight windows with viral potential from the source waveform."""
     duration = max(10.0, source.duration)
@@ -212,7 +213,7 @@ async def detect_highlights(
             title = f"{title} #{idx + 1}"
             transcript = ""
             words = []
-            if source.has_audio:
+            if auto_transcribe and source.has_audio:
                 try:
                     from .config import PROJECTS_DIR
                     from .transcriber import is_whisper_installed, transcribe_audio_slice

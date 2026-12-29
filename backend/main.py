@@ -377,6 +377,7 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
                 min_clip_sec=req.min_clip_sec,
                 max_clip_sec=req.max_clip_sec,
                 layout=req.layout,
+                auto_transcribe=False,
             )
         )
 
