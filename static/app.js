@@ -455,6 +455,42 @@
     $("wm-speed-val").textContent = `${Number($("wm-speed").value).toFixed(1)}×`;
   }
 
+  const CAM_CROP_PRESETS = {
+    top_left: { preset: "top_left", x: 0.0, y: 0.0, w: 0.36, h: 0.40 },
+    center_top: { preset: "center_top", x: 0.32, y: 0.0, w: 0.36, h: 0.40 },
+    top_right: { preset: "top_right", x: 0.64, y: 0.0, w: 0.36, h: 0.40 },
+    bottom_left: { preset: "bottom_left", x: 0.0, y: 0.60, w: 0.36, h: 0.40 },
+    bottom_right: { preset: "bottom_right", x: 0.64, y: 0.60, w: 0.36, h: 0.40 },
+  };
+
+  function getCamCrop(clip) {
+    const c = clip?.cam_crop || CAM_CROP_PRESETS.top_right;
+    const w = Math.max(0.10, Math.min(1.0, Number(c.w ?? 0.36)));
+    const h = Math.max(0.10, Math.min(1.0, Number(c.h ?? 0.40)));
+    const x = Math.max(0.0, Math.min(1.0 - w, Number(c.x ?? 0.64)));
+    const y = Math.max(0.0, Math.min(1.0 - h, Number(c.y ?? 0.0)));
+    return { preset: c.preset || "top_right", x, y, w, h };
+  }
+
+  function populateCamCropControls(clip) {
+    const bar = $("split-cam-bar");
+    if (!bar) return;
+    bar.classList.toggle("hidden", clip.layout !== "split");
+    const c = getCamCrop(clip);
+    document.querySelectorAll("#cam-preset-switcher .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.cam === c.preset);
+    });
+    const setSlider = (id, valId, frac) => {
+      const pct = Math.round(frac * 100);
+      if ($(id)) $(id).value = String(pct);
+      if ($(valId)) $(valId).textContent = `${pct}%`;
+    };
+    setSlider("cam-x", "cam-x-val", c.x);
+    setSlider("cam-y", "cam-y-val", c.y);
+    setSlider("cam-w", "cam-w-val", c.w);
+    setSlider("cam-h", "cam-h-val", c.h);
+  }
+
   function selectClip(clipId, seekVideo = false) {
     state.activeClipId = clipId;
     const clip = activeClip();
@@ -467,6 +503,7 @@
     document.querySelectorAll("#layout-switcher .seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.layout === clip.layout);
     });
+    populateCamCropControls(clip);
 
     // Update trim readouts
     $("trim-start-val").textContent = `${clip.start.toFixed(1)}s`;
@@ -675,17 +712,18 @@
         ctx.fillRect(0, 0, cw, ch);
 
         if (clip.layout === "split") {
-          // Top panel: facecam region (top-right crop)
-          const camW = vw * 0.36;
-          const camH = vh * 0.42;
-          const camX = vw * 0.64;
-          const topH = Math.round(ch * 0.354);
-          drawCover(ctx, video, camX, 0, camW, camH, 0, 0, cw, topH);
+          // Upper 30%: streamer camera POV | Lower 70%: centered gameplay POV
+          const cc = getCamCrop(clip);
+          const camW = vw * cc.w;
+          const camH = vh * cc.h;
+          const camX = vw * cc.x;
+          const camY = vh * cc.y;
+          const topH = Math.round(ch * 0.30);
+          drawCover(ctx, video, camX, camY, camW, camH, 0, 0, cw, topH);
 
-          // Bottom panel: centered gameplay action
           const botY = topH;
           const botH = ch - topH;
-          const gameW = Math.min(vw, vh * 0.87);
+          const gameW = Math.min(vw, vh * 0.8036);
           const gameX = (vw - gameW) / 2;
           drawCover(ctx, video, gameX, 0, gameW, vh, 0, botY, cw, botH);
 
@@ -1152,8 +1190,72 @@
       btn.addEventListener("click", () => {
         document.querySelectorAll("#layout-switcher .seg-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
+        const bar = $("split-cam-bar");
+        if (bar) bar.classList.toggle("hidden", btn.dataset.layout !== "split");
         patchActiveClip({ layout: btn.dataset.layout }, `Switched framing to ${btn.dataset.layout}`);
       });
+    });
+
+    // Split Cam streamer facecam position controls (upper 30%)
+    const collectCamCrop = (preset = "custom") => {
+      const w = Math.max(0.10, Math.min(1.0, (Number($("cam-w")?.value) || 36) / 100));
+      const h = Math.max(0.10, Math.min(1.0, (Number($("cam-h")?.value) || 40) / 100));
+      const x = Math.max(0.0, Math.min(1.0 - w, (Number($("cam-x")?.value) || 0) / 100));
+      const y = Math.max(0.0, Math.min(1.0 - h, (Number($("cam-y")?.value) || 0) / 100));
+      return { preset, x: Number(x.toFixed(3)), y: Number(y.toFixed(3)), w: Number(w.toFixed(3)), h: Number(h.toFixed(3)) };
+    };
+    document.querySelectorAll("#cam-preset-switcher .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const presetKey = btn.dataset.cam;
+        const cfg = CAM_CROP_PRESETS[presetKey];
+        const clip = activeClip();
+        if (!cfg || !clip) return;
+        clip.cam_crop = { ...cfg };
+        populateCamCropControls(clip);
+        patchActiveClip({ cam_crop: { ...cfg } }, `Streamer cam moved to ${btn.textContent}`);
+      });
+    });
+    $("btn-toggle-cam-tune")?.addEventListener("click", () => {
+      $("split-cam-sliders")?.classList.toggle("hidden");
+    });
+    ["cam-x", "cam-y", "cam-w", "cam-h"].forEach((id) => {
+      $(id)?.addEventListener("input", () => {
+        const clip = activeClip();
+        if (!clip) return;
+        const cfg = collectCamCrop("custom");
+        clip.cam_crop = cfg;
+        $("cam-x-val").textContent = `${Math.round(cfg.x * 100)}%`;
+        $("cam-y-val").textContent = `${Math.round(cfg.y * 100)}%`;
+        $("cam-w-val").textContent = `${Math.round(cfg.w * 100)}%`;
+        $("cam-h-val").textContent = `${Math.round(cfg.h * 100)}%`;
+        document.querySelectorAll("#cam-preset-switcher .seg-btn").forEach((b) => b.classList.remove("active"));
+      });
+      $(id)?.addEventListener("change", () => {
+        const clip = activeClip();
+        if (!clip) return;
+        const cfg = collectCamCrop("custom");
+        clip.cam_crop = cfg;
+        patchActiveClip({ cam_crop: cfg });
+      });
+    });
+    $("btn-cam-apply-all")?.addEventListener("click", async () => {
+      const clip = activeClip();
+      if (!clip || !state.project) return;
+      const cfg = getCamCrop(clip);
+      try {
+        const proj = await api(
+          `/api/projects/${state.project.source.project_id}/apply-cam-crop-all`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(cfg),
+          }
+        );
+        state.project = proj;
+        toast("Streamer cam position applied to all clips!", "ok");
+      } catch (err) {
+        toast(err.message);
+      }
     });
 
     // Safe zone overlay toggle

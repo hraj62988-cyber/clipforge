@@ -49,6 +49,7 @@ from .storage import (
 from .copywriter import generate_viral_copy
 from .ingest import generate_demo_stream, ingest_from_upload, ingest_from_url, is_aria2_available
 from .models import (
+    CamCropConfig,
     ClipSegment,
     ClipUpdateRequest,
     CopyRegenerateRequest,
@@ -445,6 +446,10 @@ def update_clip(project_id: str, clip_id: str, payload: ClipUpdateRequest) -> Cl
         clip.layout = payload.layout
         clip.rendered_url = None
 
+    if payload.cam_crop is not None:
+        clip.cam_crop = payload.cam_crop
+        clip.rendered_url = None
+
     if payload.transcript is not None:
         clip.transcript = payload.transcript
         if payload.words is None:
@@ -512,6 +517,17 @@ def apply_watermark_all(project_id: str, payload: WatermarkConfig) -> ProjectSta
     state = _load_project(project_id)
     for clip in state.clips:
         clip.watermark = payload.model_copy(deep=True)
+        clip.rendered_url = None
+    _save_project(state)
+    return state
+
+
+@app.post("/api/projects/{project_id}/apply-cam-crop-all")
+def apply_cam_crop_all(project_id: str, payload: CamCropConfig) -> ProjectState:
+    """Apply Split Cam streamer facecam crop position across all clips in the project."""
+    state = _load_project(project_id)
+    for clip in state.clips:
+        clip.cam_crop = payload.model_copy(deep=True)
         clip.rendered_url = None
     _save_project(state)
     return state

@@ -409,6 +409,47 @@ button, input, select, textarea {
   color: var(--text-primary);
 }
 
+.split-cam-bar {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.split-cam-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.split-cam-sliders {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.cam-slider-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.cam-slider-item em {
+  font-style: normal;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  margin-left: 3px;
+}
+
 .preview-wrap {
   flex: 1;
   min-height: 0;

@@ -54,19 +54,36 @@ def _wrap_hook_banner(text: str, width: int = 24, max_lines: int = 2) -> str:
     return "\n".join(lines).upper()
 
 
-def _layout_filter_chain(layout: str, in_label: str, out_label: str, uid: str) -> str:
+def _layout_filter_chain(
+    layout: str,
+    in_label: str,
+    out_label: str,
+    uid: str,
+    cam_crop: Optional[object] = None,
+) -> str:
     """Build unique-label 16:9 -> 9:16 (1080x1920) FFmpeg layout graph."""
     if layout == "split":
         cam = f"cam_{uid}"
         game = f"game_{uid}"
         top = f"top_{uid}"
         bot = f"bot_{uid}"
+        cx = float(getattr(cam_crop, "x", 0.64) if cam_crop is not None else 0.64)
+        cy = float(getattr(cam_crop, "y", 0.0) if cam_crop is not None else 0.0)
+        cw = float(getattr(cam_crop, "w", 0.36) if cam_crop is not None else 0.36)
+        ch = float(getattr(cam_crop, "h", 0.40) if cam_crop is not None else 0.40)
+        cw = max(0.10, min(1.0, cw))
+        ch = max(0.10, min(1.0, ch))
+        cx = max(0.0, min(1.0 - cw, cx))
+        cy = max(0.0, min(1.0 - ch, cy))
+        # Upper 30% (1080x576) streamer camera POV | Lower 70% (1080x1344) gameplay POV
         return (
             f"[{in_label}]split=2[{cam}][{game}];"
-            f"[{cam}]crop=iw*0.36:ih*0.42:iw*0.64:0,scale=1080:680:force_original_aspect_ratio=increase,crop=1080:680[{top}];"
-            f"[{game}]crop=min(iw\\,ih*0.87):ih:(iw-min(iw\\,ih*0.87))/2:0,scale=1080:1240:force_original_aspect_ratio=increase,crop=1080:1240[{bot}];"
+            f"[{cam}]crop=iw*{cw:.4f}:ih*{ch:.4f}:iw*{cx:.4f}:ih*{cy:.4f},"
+            f"scale=1080:576:force_original_aspect_ratio=increase,crop=1080:576[{top}];"
+            f"[{game}]crop=min(iw\\,ih*0.8036):ih:(iw-min(iw\\,ih*0.8036))/2:0,"
+            f"scale=1080:1344:force_original_aspect_ratio=increase,crop=1080:1344[{bot}];"
             f"[{top}][{bot}]vstack=inputs=2,"
-            f"drawbox=x=0:y=676:w=1080:h=8:color=#0f172a@0.95:t=fill[{out_label}]"
+            f"drawbox=x=0:y=572:w=1080:h=8:color=#0f172a@0.95:t=fill[{out_label}]"
         )
     if layout == "blur":
         bg = f"bg_{uid}"
@@ -152,8 +169,8 @@ def build_render_command(
             "-ss", f"{hook_abs_start:.2f}", "-t", f"{hook_dur:.2f}", "-i", str(source_path),
             "-ss", f"{clip.start:.2f}", "-t", f"{clip_dur:.2f}", "-i", str(source_path),
         ]
-        filter_parts.append(_layout_filter_chain(clip.layout, "0:v", "hv0", "h"))
-        filter_parts.append(_layout_filter_chain(clip.layout, "1:v", "mv0", "m"))
+        filter_parts.append(_layout_filter_chain(clip.layout, "0:v", "hv0", "h", cam_crop=clip.cam_crop))
+        filter_parts.append(_layout_filter_chain(clip.layout, "1:v", "mv0", "m", cam_crop=clip.cam_crop))
 
         # Hook teaser overlay banner + quick white flash fade-out at transition seam
         hook_fx: list[str] = ["fps=30", "setsar=1"]
@@ -185,7 +202,7 @@ def build_render_command(
             filter_parts.append("[hv][mv]concat=n=2:v=1:a=0[cv]")
     else:
         cmd += ["-ss", f"{clip.start:.2f}", "-t", f"{clip_dur:.2f}", "-i", str(source_path)]
-        filter_parts.append(_layout_filter_chain(clip.layout, "0:v", "mv0", "m"))
+        filter_parts.append(_layout_filter_chain(clip.layout, "0:v", "mv0", "m", cam_crop=clip.cam_crop))
         filter_parts.append(f"[mv0]fps=30,setsar=1,ass='{ass_filename}'[cv]")
         if source.has_audio:
             filter_parts.append("[0:a]loudnorm=I=-14:TP=-1.5:LRA=11[aout]")

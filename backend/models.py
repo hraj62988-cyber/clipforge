@@ -91,6 +91,17 @@ class WatermarkConfig(BaseModel):
     color: str = "#FFFFFF"
 
 
+CamCropPreset = Literal["top_right", "top_left", "bottom_left", "bottom_right", "center_top", "custom"]
+
+
+class CamCropConfig(BaseModel):
+    preset: CamCropPreset = "top_right"
+    x: float = Field(default=0.64, ge=0.0, le=0.95)
+    y: float = Field(default=0.0, ge=0.0, le=0.95)
+    w: float = Field(default=0.36, ge=0.10, le=1.0)
+    h: float = Field(default=0.40, ge=0.10, le=1.0)
+
+
 class ClipSegment(BaseModel):
     id: str
     title: str
@@ -103,6 +114,7 @@ class ClipSegment(BaseModel):
     audio_energy: int = Field(ge=0, le=100)
     reason: str = ""
     layout: LayoutMode = "split"
+    cam_crop: CamCropConfig = Field(default_factory=CamCropConfig)
     transcript: str = ""
     words: list[WordToken] = Field(default_factory=list)
     style: SubtitleStyle = Field(default_factory=SubtitleStyle)
@@ -172,6 +184,7 @@ class ClipUpdateRequest(BaseModel):
     start: Optional[float] = None
     end: Optional[float] = None
     layout: Optional[LayoutMode] = None
+    cam_crop: Optional[CamCropConfig] = None
     transcript: Optional[str] = None
     words: Optional[list[WordToken]] = None
     style: Optional[SubtitleStyle] = None

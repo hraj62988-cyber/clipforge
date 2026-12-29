@@ -104,6 +104,27 @@
           </div>
         </div>
 
+        <div class="split-cam-bar" id="split-cam-bar">
+          <div class="split-cam-row">
+            <span class="muted-xs" style="font-weight:600;white-space:nowrap;">Streamer Cam (Top 30%):</span>
+            <div class="segmented" id="cam-preset-switcher" role="group" aria-label="Streamer facecam corner">
+              <button type="button" data-cam="top_left" class="seg-btn">Top-L</button>
+              <button type="button" data-cam="center_top" class="seg-btn">Top-C</button>
+              <button type="button" data-cam="top_right" class="seg-btn active">Top-R</button>
+              <button type="button" data-cam="bottom_left" class="seg-btn">Bot-L</button>
+              <button type="button" data-cam="bottom_right" class="seg-btn">Bot-R</button>
+            </div>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-toggle-cam-tune">Adjust</button>
+            <button type="button" class="btn btn-xs btn-primary-subtle" id="btn-cam-apply-all" title="Apply this camera position to every clip">Apply All</button>
+          </div>
+          <div class="split-cam-sliders hidden" id="split-cam-sliders">
+            <label class="cam-slider-item"><span>X <em id="cam-x-val">64%</em></span><input id="cam-x" type="range" min="0" max="90" value="64" class="range" /></label>
+            <label class="cam-slider-item"><span>Y <em id="cam-y-val">0%</em></span><input id="cam-y" type="range" min="0" max="90" value="0" class="range" /></label>
+            <label class="cam-slider-item"><span>W <em id="cam-w-val">36%</em></span><input id="cam-w" type="range" min="12" max="100" value="36" class="range" /></label>
+            <label class="cam-slider-item"><span>H <em id="cam-h-val">40%</em></span><input id="cam-h" type="range" min="12" max="100" value="40" class="range" /></label>
+          </div>
+        </div>
+
         <div class="preview-wrap">
           <div class="phone-stage" id="phone-stage">
             <!-- Hidden real video element driving both canvas render and audio playback -->
