@@ -444,8 +444,12 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
                             transcribe_clip(clip, source, model_size=whisper_model, language="auto")
                             clip.compliance = evaluate_compliance(clip, source)
                             whisper_captioned += 1
-                        except Exception:
-                            pass
+                            _save_project(ProjectState(source=source, clips=clips, ai_mode=str(settings["ai_provider"])))
+                        except Exception as w_exc:
+                            _update_ingest_job(
+                                job_id,
+                                whisper_message=f"Clip {idx}/{total_w} caption skipped: {str(w_exc)[:120]}",
+                            )
                     _update_ingest_job(
                         job_id,
                         whisper_phase="done",

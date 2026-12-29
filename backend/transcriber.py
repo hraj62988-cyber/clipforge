@@ -448,11 +448,13 @@ def _get_whisper_model(model_size: str, local_dir: Optional[Path] = None):
             else:
                 resolved_dir = _find_existing_hf_snapshot(size)
 
+        cpu_threads = max(2, min(8, os.cpu_count() or 4))
         if resolved_dir is not None:
             model = WhisperModel(
                 str(resolved_dir),
                 device="cpu",
                 compute_type="int8",
+                cpu_threads=cpu_threads,
                 local_files_only=True,
             )
         else:
@@ -461,6 +463,7 @@ def _get_whisper_model(model_size: str, local_dir: Optional[Path] = None):
                 size,
                 device="cpu",
                 compute_type="int8",
+                cpu_threads=cpu_threads,
                 download_root=str(WHISPER_CACHE_DIR),
             )
         _MODEL_CACHE[size] = model
@@ -589,7 +592,7 @@ def _extract_clip_audio_wav(source_path: Path, start: float, duration: float, ou
         "-c:a", "pcm_s16le",
         str(out_wav),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if res.returncode != 0:
         err = (res.stderr or "FFmpeg audio extraction failed").strip()[:400]
         raise RuntimeError(f"Could not extract audio for transcription: {err}")
@@ -651,7 +654,8 @@ def transcribe_audio_slice(
             word_timestamps=True,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 400},
-            beam_size=5,
+            beam_size=1,
+            best_of=1,
             condition_on_previous_text=False,
         )
 
