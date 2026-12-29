@@ -245,8 +245,33 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
         proj_dir.mkdir(parents=True, exist_ok=True)
         whisper_model = (req.whisper_model or get_default_model()).strip().lower()
 
+        def _recalc_combined_percent() -> None:
+            with _INGEST_JOBS_LOCK:
+                job = _INGEST_JOBS.get(job_id)
+                if job is None:
+                    return
+                phase = job.get("phase")
+                if phase in ("done", "error", "analyzing", "captioning"):
+                    return
+                v_pct = float(job.get("video_percent") or 0.0)
+                if not req.auto_caption:
+                    combined = v_pct * 0.94
+                else:
+                    w_pct = float(job.get("whisper_percent") or 0.0)
+                    if req.prefer_subtitles:
+                        s_pct = float(job.get("subs_percent") or 0.0)
+                        combined = (v_pct * 0.60) + (w_pct * 0.28) + (s_pct * 0.06)
+                    else:
+                        combined = (v_pct * 0.64) + (w_pct * 0.30)
+                prev = float(job.get("percent") or 0.0)
+                job["percent"] = round(max(prev, min(94.0, combined)), 1)
+
         def _on_progress(data: dict) -> None:
-            _update_ingest_job(job_id, **data)
+            payload = dict(data)
+            if "percent" in payload:
+                payload["video_percent"] = float(payload.pop("percent") or 0.0)
+            _update_ingest_job(job_id, **payload)
+            _recalc_combined_percent()
 
         # Parallel Thread B: install faster-whisper (if needed) + download/warm model
         whisper_result: dict[str, object] = {"ok": False, "detail": ""}
@@ -256,6 +281,7 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
                 job_id,
                 whisper_phase="starting",
                 whisper_model=whisper_model,
+                whisper_percent=1.0,
                 whisper_message=f"Preparing Whisper '{whisper_model}' in parallel...",
             )
 
@@ -266,12 +292,25 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
                         whisper_phase=phase,
                         whisper_message=msg,
                     )
+
+                def _w_pct(pct: float, dl_mb: float, tot_mb: float) -> None:
+                    _update_ingest_job(
+                        job_id,
+                        whisper_percent=pct,
+                        whisper_downloaded_mb=dl_mb,
+                        whisper_total_mb=tot_mb,
+                    )
+                    _recalc_combined_percent()
+
                 ok, detail = prepare_whisper_model(
                     model_size=whisper_model,
                     progress_callback=_w_prog,
+                    percent_callback=_w_pct,
                 )
                 whisper_result["ok"] = ok
                 whisper_result["detail"] = detail
+                _update_ingest_job(job_id, whisper_percent=100.0)
+                _recalc_combined_percent()
 
             whisper_thread = threading.Thread(target=_whisper_worker, daemon=True)
             whisper_thread.start()
@@ -283,6 +322,7 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
             _update_ingest_job(
                 job_id,
                 subs_status="downloading",
+                subs_percent=10.0,
                 subs_message="Checking platform subtitles in parallel...",
             )
 
@@ -293,14 +333,17 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
                     _update_ingest_job(
                         job_id,
                         subs_status="found",
+                        subs_percent=100.0,
                         subs_message=f"Subtitles ready ({sub_path.name})",
                     )
                 else:
                     _update_ingest_job(
                         job_id,
                         subs_status="none",
+                        subs_percent=100.0,
                         subs_message=f"No subtitles found — will use Whisper '{whisper_model}'",
                     )
+                _recalc_combined_percent()
 
             subs_thread = threading.Thread(target=_subs_worker, daemon=True)
             subs_thread.start()
@@ -314,6 +357,9 @@ def _run_ingest_job(job_id: str, req: IngestUrlRequest) -> None:
             progress_callback=_on_progress,
             project_id=project_id,
         )
+        _update_ingest_job(job_id, video_percent=100.0)
+        _recalc_combined_percent()
+
         # Immediately persist downloaded video so it is never lost if analysis is interrupted
         settings = get_runtime_settings()
         _save_project(ProjectState(source=source, clips=[], ai_mode=str(settings["ai_provider"])))
@@ -457,6 +503,7 @@ def start_ingest_url(req: IngestUrlRequest) -> dict:
             "phase": "resolving",
             "engine": engine,
             "percent": 1.0,
+            "video_percent": 0.0,
             "speed_bytes_per_sec": 0.0,
             "speed_mb_s": 0.0,
             "speed_mbps": 0.0,
@@ -467,12 +514,16 @@ def start_ingest_url(req: IngestUrlRequest) -> dict:
             "message": f"Starting turbo download ({engine})...",
             "whisper_phase": "starting" if req.auto_caption else "disabled",
             "whisper_model": whisper_model,
+            "whisper_percent": 0.0 if req.auto_caption else 100.0,
+            "whisper_downloaded_mb": 0.0,
+            "whisper_total_mb": 0.0,
             "whisper_message": (
                 f"Preparing Whisper '{whisper_model}' in parallel..."
                 if req.auto_caption
                 else "Auto-caption disabled"
             ),
             "subs_status": "downloading" if (req.auto_caption and req.prefer_subtitles) else "skipped",
+            "subs_percent": 0.0 if (req.auto_caption and req.prefer_subtitles) else 100.0,
             "subs_message": (
                 "Checking platform subtitles in parallel..."
                 if (req.auto_caption and req.prefer_subtitles)

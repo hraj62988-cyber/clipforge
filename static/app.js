@@ -1597,9 +1597,24 @@
           metaEl.textContent = parts.join(" · ");
 
           if (captionsEl && autoCaption) {
-            const cParts = [];
-            if (job.subs_message) cParts.push(job.subs_message);
-            if (job.whisper_message) cParts.push(job.whisper_message);
+            const vPct = Math.round(Number(job.video_percent) || 0);
+            const sPct = Math.round(Number(job.subs_percent) || 0);
+            const wPct = Math.round(Number(job.whisper_percent) || 0);
+            const wModel = job.whisper_model || whisperModel;
+            const cParts = [`Video ${vPct}%`];
+            if (job.subs_status && job.subs_status !== "skipped") {
+              const sLabel = job.subs_status === "found" ? "found" : job.subs_status === "none" ? "none" : `${sPct}%`;
+              cParts.push(`Subs ${sLabel}`);
+            }
+            if (job.whisper_phase && job.whisper_phase !== "disabled") {
+              const wMb = Number(job.whisper_total_mb) > 0 && Number(job.whisper_downloaded_mb) >= 1 && wPct < 100
+                ? ` (${Math.round(Number(job.whisper_downloaded_mb))}/${Math.round(Number(job.whisper_total_mb))} MB)`
+                : "";
+              const wLabel = job.whisper_phase === "ready" || job.whisper_phase === "done"
+                ? "ready"
+                : `${wPct}%${wMb}`;
+              cParts.push(`Whisper ${wModel} ${wLabel}`);
+            }
             captionsEl.textContent = cParts.join(" · ");
           }
 

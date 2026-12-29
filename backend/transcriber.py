@@ -131,18 +131,50 @@ def _get_whisper_model(model_size: str):
         return model, size
 
 
+EXPECTED_MODEL_MB: dict[str, float] = {
+    "tiny": 75.0,
+    "base": 145.0,
+    "small": 465.0,
+    "medium": 1500.0,
+}
+
+
+def _get_cached_model_bytes(model_size: str) -> int:
+    """Estimate downloaded bytes for a faster-whisper model inside WHISPER_CACHE_DIR."""
+    total = 0
+    if not WHISPER_CACHE_DIR.exists():
+        return 0
+    marker = f"faster-whisper-{model_size}".lower()
+    try:
+        for entry in WHISPER_CACHE_DIR.iterdir():
+            if marker not in entry.name.lower():
+                continue
+            for p in entry.rglob("*"):
+                if p.is_file():
+                    try:
+                        total += p.stat().st_size
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return total
+
+
 def prepare_whisper_model(
     model_size: Optional[str] = None,
     progress_callback: Optional[Callable[[str, str], None]] = None,
+    percent_callback: Optional[Callable[[float, float, float], None]] = None,
 ) -> tuple[bool, str]:
     """Ensure faster-whisper is installed and the requested model is downloaded & warmed up.
 
     Designed to run in a background thread in parallel with video download so the user
     never waits sequentially for Whisper setup after the video finishes downloading.
+    `percent_callback`, when provided, receives `(percent_0_to_100, downloaded_mb, total_mb)`.
     """
     resolved = (model_size or get_default_model()).strip().lower()
     if resolved not in VALID_MODEL_IDS:
         resolved = get_default_model()
+    expected_mb = EXPECTED_MODEL_MB.get(resolved, 465.0)
 
     def _report(phase: str, msg: str) -> None:
         if progress_callback:
@@ -151,9 +183,20 @@ def prepare_whisper_model(
             except Exception:
                 pass
 
+    def _report_pct(pct: float, dl_mb: float = 0.0, tot_mb: float = expected_mb) -> None:
+        if percent_callback:
+            try:
+                percent_callback(round(max(0.0, min(100.0, pct)), 1), round(dl_mb, 1), round(tot_mb, 1))
+            except Exception:
+                pass
+
+    stop_monitor = threading.Event()
+    monitor_thread: Optional[threading.Thread] = None
+
     try:
         if not is_whisper_installed():
             _report("installing", "Installing free local Whisper in parallel...")
+            _report_pct(5.0, 0.0, expected_mb)
             res = install_whisper_runtime()
             if not res.get("ok") and not is_whisper_installed():
                 # If another thread was installing simultaneously, wait briefly for it
@@ -167,18 +210,55 @@ def prepare_whisper_model(
             if not is_whisper_installed():
                 msg = str(res.get("message") or "Whisper install failed")
                 _report("error", msg)
+                _report_pct(100.0, 0.0, expected_mb)
                 return False, msg
+            _report_pct(12.0, 0.0, expected_mb)
 
         if resolved in _MODEL_CACHE:
             _report("ready", f"Whisper ({resolved}) ready & cached!")
+            _report_pct(100.0, expected_mb, expected_mb)
             return True, resolved
 
         _report("downloading_model", f"Downloading Whisper '{resolved}' model in parallel...")
+        baseline_bytes = _get_cached_model_bytes(resolved)
+
+        def _monitor_download() -> None:
+            while not stop_monitor.is_set():
+                cur_bytes = _get_cached_model_bytes(resolved)
+                dl_mb = cur_bytes / (1024 * 1024)
+                ratio = min(0.95, dl_mb / max(1.0, expected_mb))
+                # Map download progress to 12%..96% (or 0%..96% if already installed)
+                base_pct = 12.0 if baseline_bytes == 0 and dl_mb < 1.0 else 5.0
+                pct = max(base_pct, min(96.0, ratio * 100.0))
+                _report_pct(pct, dl_mb, expected_mb)
+                _report(
+                    "downloading_model",
+                    (
+                        f"Whisper '{resolved}': {pct:.0f}% ({dl_mb:.0f} / ~{expected_mb:.0f} MB)"
+                        if dl_mb >= 1.0
+                        else f"Downloading Whisper '{resolved}' (~{expected_mb:.0f} MB)..."
+                    ),
+                )
+                stop_monitor.wait(0.6)
+
+        monitor_thread = threading.Thread(target=_monitor_download, daemon=True)
+        monitor_thread.start()
+
         _get_whisper_model(resolved)
+        stop_monitor.set()
+        if monitor_thread is not None:
+            monitor_thread.join(timeout=1.5)
+
+        final_mb = max(expected_mb, _get_cached_model_bytes(resolved) / (1024 * 1024))
+        _report_pct(100.0, final_mb, final_mb)
         _report("ready", f"Whisper ({resolved}) ready!")
         return True, resolved
     except Exception as exc:
+        stop_monitor.set()
+        if monitor_thread is not None:
+            monitor_thread.join(timeout=1.5)
         msg = f"Whisper setup skipped: {exc}"
+        _report_pct(100.0, 0.0, expected_mb)
         _report("error", msg)
         return False, msg
 
