@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -107,29 +109,14 @@ def install_whisper_runtime() -> dict:
             _INSTALL_STATE["installing"] = False
 
 
-def _get_whisper_model(model_size: str):
-    """Lazily load and cache a WhisperModel instance for fast repeated transcriptions."""
-    size = (model_size or get_default_model()).strip().lower()
-    if size not in VALID_MODEL_IDS:
-        size = get_default_model()
+_HF_MODEL_REPOS: dict[str, str] = {
+    "tiny": "Systran/faster-whisper-tiny",
+    "base": "Systran/faster-whisper-base",
+    "small": "Systran/faster-whisper-small",
+    "medium": "Systran/faster-whisper-medium",
+}
 
-    with _MODEL_LOCK:
-        cached = _MODEL_CACHE.get(size)
-        if cached is not None:
-            return cached, size
-
-        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
-
-        # Prefer CPU int8 for smallest download/memory footprint & maximum reliability without cuDNN
-        model = WhisperModel(
-            size,
-            device="cpu",
-            compute_type="int8",
-            download_root=str(WHISPER_CACHE_DIR),
-        )
-        _MODEL_CACHE[size] = model
-        return model, size
-
+_MODEL_REQUIRED_FILES = ("config.json", "tokenizer.json", "vocabulary.txt", "model.bin")
 
 EXPECTED_MODEL_MB: dict[str, float] = {
     "tiny": 75.0,
@@ -137,6 +124,32 @@ EXPECTED_MODEL_MB: dict[str, float] = {
     "small": 465.0,
     "medium": 1500.0,
 }
+
+
+def _local_model_dir(model_size: str) -> Path:
+    return WHISPER_CACHE_DIR / f"faster-whisper-{model_size}"
+
+
+def _is_local_model_complete(model_dir: Path) -> bool:
+    if not model_dir.exists():
+        return False
+    for fname in _MODEL_REQUIRED_FILES:
+        fp = model_dir / fname
+        if not fp.exists() or fp.stat().st_size == 0:
+            return False
+    # model.bin should be reasonably sized (>10 MB even for tiny)
+    return (model_dir / "model.bin").stat().st_size > 10 * 1024 * 1024
+
+
+def _find_existing_hf_snapshot(model_size: str) -> Optional[Path]:
+    """Return an existing HuggingFace Hub snapshot directory if already downloaded."""
+    hf_dir = WHISPER_CACHE_DIR / f"models--Systran--faster-whisper-{model_size}" / "snapshots"
+    if not hf_dir.exists():
+        return None
+    for snap in sorted(hf_dir.iterdir(), reverse=True):
+        if snap.is_dir() and _is_local_model_complete(snap):
+            return snap
+    return None
 
 
 def _get_cached_model_bytes(model_size: str) -> int:
@@ -160,6 +173,243 @@ def _get_cached_model_bytes(model_size: str) -> int:
     return total
 
 
+def _turbo_download_model_files(
+    model_size: str,
+    report_msg: Callable[[str, str], None],
+    report_pct: Callable[[float, float, float], None],
+) -> Optional[Path]:
+    """Download a faster-whisper model using aria2c 16x or 8-thread HTTP Range requests.
+
+    Returns the complete local model directory on success, or None to fall back to HF Hub.
+    """
+    repo = _HF_MODEL_REPOS.get(model_size)
+    if not repo:
+        return None
+
+    model_dir = _local_model_dir(model_size)
+    if _is_local_model_complete(model_dir):
+        sz_mb = (model_dir / "model.bin").stat().st_size / (1024 * 1024)
+        report_pct(100.0, sz_mb, sz_mb)
+        return model_dir
+
+    existing_snap = _find_existing_hf_snapshot(model_size)
+    if existing_snap is not None:
+        sz_mb = (existing_snap / "model.bin").stat().st_size / (1024 * 1024)
+        report_pct(100.0, sz_mb, sz_mb)
+        return existing_snap
+
+    import httpx
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    base_url = f"https://huggingface.co/{repo}/resolve/main"
+    expected_mb = EXPECTED_MODEL_MB.get(model_size, 465.0)
+
+    # 1. Fetch tiny metadata files quickly (config, tokenizer, vocabulary)
+    try:
+        with httpx.Client(follow_redirects=True, timeout=30.0) as client:
+            for fname in ("config.json", "tokenizer.json", "vocabulary.txt"):
+                dest = model_dir / fname
+                if dest.exists() and dest.stat().st_size > 0:
+                    continue
+                resp = client.get(f"{base_url}/{fname}")
+                if resp.status_code == 200 and resp.content:
+                    tmp = dest.with_suffix(dest.suffix + ".tmp")
+                    tmp.write_bytes(resp.content)
+                    tmp.replace(dest)
+    except Exception:
+        return None
+
+    model_url = f"{base_url}/model.bin"
+    final_bin = model_dir / "model.bin"
+    part_bin = model_dir / "model.bin.part"
+
+    # Resolve final redirect URL and exact Content-Length
+    total_size = 0
+    supports_range = False
+    direct_url = model_url
+    try:
+        with httpx.Client(follow_redirects=True, timeout=20.0) as client:
+            r = client.head(model_url)
+            direct_url = str(r.url)
+            total_size = int(r.headers.get("content-length") or 0)
+            supports_range = "bytes" in (r.headers.get("accept-ranges") or "").lower()
+    except Exception:
+        total_size = 0
+
+    total_mb = (total_size / (1024 * 1024)) if total_size > 0 else expected_mb
+
+    # 2a. Fastest path: aria2c 16-connection download (if installed)
+    if shutil.which("aria2c"):
+        stop_ev = threading.Event()
+        t0 = time.monotonic()
+
+        def _poll_aria2() -> None:
+            while not stop_ev.is_set():
+                if part_bin.exists():
+                    try:
+                        dl = part_bin.stat().st_size
+                    except OSError:
+                        dl = 0
+                    dl_mb = dl / (1024 * 1024)
+                    pct = min(98.0, (dl_mb / max(1.0, total_mb)) * 100.0)
+                    elapsed = max(0.1, time.monotonic() - t0)
+                    speed = dl_mb / elapsed
+                    report_pct(pct, dl_mb, total_mb)
+                    report_msg(
+                        "downloading_model",
+                        f"Whisper '{model_size}' (aria2c 16×): {pct:.0f}% ({dl_mb:.0f}/{total_mb:.0f} MB · {speed:.1f} MB/s)",
+                    )
+                stop_ev.wait(0.4)
+
+        poller = threading.Thread(target=_poll_aria2, daemon=True)
+        poller.start()
+        try:
+            cmd = [
+                "aria2c",
+                "-x", "16",
+                "-s", "16",
+                "-k", "1M",
+                "--min-split-size=1M",
+                "--max-connection-per-server=16",
+                "--file-allocation=none",
+                "--continue=true",
+                "--allow-overwrite=true",
+                "--auto-file-renaming=false",
+                "-d", str(model_dir),
+                "-o", "model.bin.part",
+                direct_url,
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            stop_ev.set()
+            poller.join(timeout=1.5)
+            if res.returncode == 0 and part_bin.exists() and part_bin.stat().st_size > 10 * 1024 * 1024:
+                part_bin.replace(final_bin)
+                final_mb = final_bin.stat().st_size / (1024 * 1024)
+                report_pct(100.0, final_mb, final_mb)
+                return model_dir
+        except Exception:
+            stop_ev.set()
+            poller.join(timeout=1.5)
+
+    # 2b. Parallel 8-thread HTTP Range download via httpx (no extra tools required!)
+    if total_size > 10 * 1024 * 1024 and supports_range:
+        num_workers = 8
+        chunk_bytes = 4 * 1024 * 1024  # 4 MB chunks
+        ranges: list[tuple[int, int]] = []
+        pos = 0
+        while pos < total_size:
+            end = min(total_size - 1, pos + chunk_bytes - 1)
+            ranges.append((pos, end))
+            pos = end + 1
+
+        # Pre-size part file for safe random-offset writes
+        with part_bin.open("wb") as f:
+            f.seek(total_size - 1)
+            f.write(b"\0")
+
+        downloaded_bytes = 0
+        dl_lock = threading.Lock()
+        t0 = time.monotonic()
+        last_report = [0.0]
+
+        def _fetch_chunk(start: int, end: int) -> None:
+            nonlocal downloaded_bytes
+            headers = {"Range": f"bytes={start}-{end}"}
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                chunk_written = 0
+                try:
+                    with httpx.Client(follow_redirects=True, timeout=60.0) as client:
+                        with client.stream("GET", direct_url, headers=headers) as resp:
+                            if resp.status_code not in (200, 206):
+                                raise RuntimeError(f"HTTP {resp.status_code}")
+                            offset = start
+                            with part_bin.open("r+b") as out_f:
+                                out_f.seek(offset)
+                                for block in resp.iter_bytes(chunk_size=256 * 1024):
+                                    if not block:
+                                        continue
+                                    out_f.write(block)
+                                    chunk_written += len(block)
+                                    with dl_lock:
+                                        downloaded_bytes += len(block)
+                                        now = time.monotonic()
+                                        if now - last_report[0] >= 0.35:
+                                            last_report[0] = now
+                                            dl_mb = downloaded_bytes / (1024 * 1024)
+                                            pct = min(99.0, (downloaded_bytes / total_size) * 100.0)
+                                            speed = dl_mb / max(0.1, now - t0)
+                                            report_pct(pct, dl_mb, total_mb)
+                                            report_msg(
+                                                "downloading_model",
+                                                f"Whisper '{model_size}' (8×): {pct:.0f}% ({dl_mb:.0f}/{total_mb:.0f} MB · {speed:.1f} MB/s)",
+                                            )
+                            return
+                except Exception as exc:
+                    last_err = exc
+                    with dl_lock:
+                        downloaded_bytes = max(0, downloaded_bytes - chunk_written)
+                    time.sleep(0.5 * (attempt + 1))
+            if last_err:
+                raise last_err
+
+        try:
+            with ThreadPoolExecutor(max_workers=num_workers) as pool:
+                futures = [pool.submit(_fetch_chunk, s, e) for s, e in ranges]
+                for fut in as_completed(futures):
+                    fut.result()
+            if part_bin.exists() and part_bin.stat().st_size == total_size:
+                part_bin.replace(final_bin)
+                final_mb = final_bin.stat().st_size / (1024 * 1024)
+                report_pct(100.0, final_mb, final_mb)
+                return model_dir
+        except Exception:
+            part_bin.unlink(missing_ok=True)
+            return None
+
+    return None
+
+
+def _get_whisper_model(model_size: str, local_dir: Optional[Path] = None):
+    """Lazily load and cache a WhisperModel instance for fast repeated transcriptions."""
+    size = (model_size or get_default_model()).strip().lower()
+    if size not in VALID_MODEL_IDS:
+        size = get_default_model()
+
+    with _MODEL_LOCK:
+        cached = _MODEL_CACHE.get(size)
+        if cached is not None:
+            return cached, size
+
+        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+
+        resolved_dir = local_dir
+        if resolved_dir is None:
+            cand = _local_model_dir(size)
+            if _is_local_model_complete(cand):
+                resolved_dir = cand
+            else:
+                resolved_dir = _find_existing_hf_snapshot(size)
+
+        if resolved_dir is not None:
+            model = WhisperModel(
+                str(resolved_dir),
+                device="cpu",
+                compute_type="int8",
+                local_files_only=True,
+            )
+        else:
+            # Prefer CPU int8 for smallest download/memory footprint & maximum reliability without cuDNN
+            model = WhisperModel(
+                size,
+                device="cpu",
+                compute_type="int8",
+                download_root=str(WHISPER_CACHE_DIR),
+            )
+        _MODEL_CACHE[size] = model
+        return model, size
+
+
 def prepare_whisper_model(
     model_size: Optional[str] = None,
     progress_callback: Optional[Callable[[str, str], None]] = None,
@@ -167,9 +417,8 @@ def prepare_whisper_model(
 ) -> tuple[bool, str]:
     """Ensure faster-whisper is installed and the requested model is downloaded & warmed up.
 
-    Designed to run in a background thread in parallel with video download so the user
-    never waits sequentially for Whisper setup after the video finishes downloading.
-    `percent_callback`, when provided, receives `(percent_0_to_100, downloaded_mb, total_mb)`.
+    Uses turbo multi-connection downloads (aria2c 16× or httpx 8-thread Range) for speed
+    and exact live `%` / MB / MB/s progress, with automatic fallback to HuggingFace Hub.
     """
     resolved = (model_size or get_default_model()).strip().lower()
     if resolved not in VALID_MODEL_IDS:
@@ -212,39 +461,41 @@ def prepare_whisper_model(
                 _report("error", msg)
                 _report_pct(100.0, 0.0, expected_mb)
                 return False, msg
-            _report_pct(12.0, 0.0, expected_mb)
+            _report_pct(10.0, 0.0, expected_mb)
 
         if resolved in _MODEL_CACHE:
             _report("ready", f"Whisper ({resolved}) ready & cached!")
             _report_pct(100.0, expected_mb, expected_mb)
             return True, resolved
 
-        _report("downloading_model", f"Downloading Whisper '{resolved}' model in parallel...")
-        baseline_bytes = _get_cached_model_bytes(resolved)
+        # Turbo multi-connection download first (8x–16x faster than default single-stream HF Hub)
+        _report("downloading_model", f"Turbo-downloading Whisper '{resolved}' (~{expected_mb:.0f} MB)...")
+        local_dir = _turbo_download_model_files(resolved, _report, _report_pct)
 
-        def _monitor_download() -> None:
-            while not stop_monitor.is_set():
-                cur_bytes = _get_cached_model_bytes(resolved)
-                dl_mb = cur_bytes / (1024 * 1024)
-                ratio = min(0.95, dl_mb / max(1.0, expected_mb))
-                # Map download progress to 12%..96% (or 0%..96% if already installed)
-                base_pct = 12.0 if baseline_bytes == 0 and dl_mb < 1.0 else 5.0
-                pct = max(base_pct, min(96.0, ratio * 100.0))
-                _report_pct(pct, dl_mb, expected_mb)
-                _report(
-                    "downloading_model",
-                    (
-                        f"Whisper '{resolved}': {pct:.0f}% ({dl_mb:.0f} / ~{expected_mb:.0f} MB)"
-                        if dl_mb >= 1.0
-                        else f"Downloading Whisper '{resolved}' (~{expected_mb:.0f} MB)..."
-                    ),
-                )
-                stop_monitor.wait(0.6)
+        if local_dir is None:
+            # Fallback to default HuggingFace Hub download with cache-size polling
+            _report("downloading_model", f"Downloading Whisper '{resolved}' via HuggingFace...")
+            def _monitor_download() -> None:
+                while not stop_monitor.is_set():
+                    cur_bytes = _get_cached_model_bytes(resolved)
+                    dl_mb = cur_bytes / (1024 * 1024)
+                    ratio = min(0.95, dl_mb / max(1.0, expected_mb))
+                    pct = max(8.0, min(96.0, ratio * 100.0))
+                    _report_pct(pct, dl_mb, expected_mb)
+                    _report(
+                        "downloading_model",
+                        (
+                            f"Whisper '{resolved}': {pct:.0f}% ({dl_mb:.0f} / ~{expected_mb:.0f} MB)"
+                            if dl_mb >= 1.0
+                            else f"Downloading Whisper '{resolved}' (~{expected_mb:.0f} MB)..."
+                        ),
+                    )
+                    stop_monitor.wait(0.6)
 
-        monitor_thread = threading.Thread(target=_monitor_download, daemon=True)
-        monitor_thread.start()
+            monitor_thread = threading.Thread(target=_monitor_download, daemon=True)
+            monitor_thread.start()
 
-        _get_whisper_model(resolved)
+        _get_whisper_model(resolved, local_dir=local_dir)
         stop_monitor.set()
         if monitor_thread is not None:
             monitor_thread.join(timeout=1.5)
