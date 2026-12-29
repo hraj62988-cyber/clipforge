@@ -36,6 +36,11 @@ def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None
 def get_runtime_settings() -> dict[str, object]:
     """Return safe, redacted runtime settings for API status checks."""
     aria2_installed = shutil.which("aria2c") is not None
+    try:
+        import faster_whisper  # noqa: F401
+        whisper_installed = True
+    except ImportError:
+        whisper_installed = False
     return {
         "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
         "openai_configured": bool(os.getenv("OPENAI_API_KEY")),
@@ -58,6 +63,8 @@ def get_runtime_settings() -> dict[str, object]:
         ),
         "aria2_installed": aria2_installed,
         "download_engine": "aria2c 16×" if aria2_installed else "yt-dlp 16× chunked",
+        "whisper_installed": whisper_installed,
+        "whisper_model": (os.getenv("WHISPER_MODEL") or "base").strip().lower(),
     }
 
 
@@ -72,6 +79,7 @@ def update_env_values(updates: dict[str, str]) -> None:
         "INSTAGRAM_ACCESS_TOKEN",
         "INSTAGRAM_USER_ID",
         "WATERMARK_CHANNEL_NAME",
+        "WHISPER_MODEL",
     }
     existing: dict[str, str] = {}
     if ENV_PATH.exists():

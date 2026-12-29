@@ -294,12 +294,58 @@
               </label>
             </div>
 
+            <div class="export-card" id="whisper-card" style="margin-bottom:12px;">
+              <div class="row-between" style="margin-bottom:6px;">
+                <span class="field-label" style="margin:0;">Free AI Auto-Captions (Whisper)</span>
+                <span class="badge-pill" id="whisper-status-badge">Checking…</span>
+              </div>
+              <p class="muted-xs" id="whisper-status-text" style="margin-bottom:8px;">
+                Runs 100% locally &amp; free using faster-whisper — listens to clip audio and generates exact, non-overlapping word-synced captions.
+              </p>
+
+              <button class="btn btn-accent btn-full" id="btn-install-whisper" type="button" style="margin-bottom:8px;">
+                Install Free Whisper
+              </button>
+
+              <div class="controls-grid" id="whisper-controls" style="margin-bottom:8px;">
+                <div>
+                  <label for="whisper-model" class="field-label-sm">Model</label>
+                  <select id="whisper-model" class="select">
+                    <option value="tiny">Tiny (~75 MB · Fastest)</option>
+                    <option value="base" selected>Base (~145 MB · Best)</option>
+                    <option value="small">Small (~465 MB · Accurate)</option>
+                    <option value="medium">Medium (~1.5 GB · Studio)</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="whisper-lang" class="field-label-sm">Language</label>
+                  <select id="whisper-lang" class="select">
+                    <option value="auto" selected>Auto-detect</option>
+                    <option value="en">English</option>
+                    <option value="hi">Hindi</option>
+                    <option value="es">Spanish</option>
+                    <option value="fr">French</option>
+                    <option value="de">German</option>
+                    <option value="pt">Portuguese</option>
+                    <option value="ja">Japanese</option>
+                    <option value="ko">Korean</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="row-gap">
+                <button class="btn btn-primary-subtle flex-1" id="btn-whisper-clip" type="button">Auto-Caption Clip</button>
+                <button class="btn btn-ghost flex-1" id="btn-whisper-all" type="button">Caption All Clips</button>
+              </div>
+              <div class="muted-xs" id="whisper-run-status" style="margin-top:6px;"></div>
+            </div>
+
             <div class="field-group">
               <label for="transcript-editor" class="field-label">
                 <span>Clip Transcript (auto-synced)</span>
                 <button class="link-btn" id="btn-save-transcript" type="button">Sync captions</button>
               </label>
-              <textarea id="transcript-editor" class="textarea" rows="4" placeholder="Edit spoken words to update live &amp; burned-in subtitles..."></textarea>
+              <textarea id="transcript-editor" class="textarea" rows="4" placeholder="Click 'Auto-Caption Clip' above to transcribe audio automatically, or edit text manually..."></textarea>
             </div>
           </div>
 

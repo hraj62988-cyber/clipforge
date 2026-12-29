@@ -20,7 +20,14 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 
 from .analyzer import detect_highlights, find_best_hook_window
-from .captions import build_words_from_transcript, generate_ass, generate_srt, list_presets, parse_style_prompt
+from .captions import (
+    build_words_from_transcript,
+    generate_ass,
+    generate_srt,
+    list_presets,
+    normalize_word_timings,
+    parse_style_prompt,
+)
 from .compliance import auto_fix_clip_compliance, evaluate_compliance
 from .config import (
     EXPORTS_DIR,
@@ -52,6 +59,7 @@ from .models import (
     ScheduleCreateRequest,
     SettingsUpdateRequest,
     StylePromptRequest,
+    TranscribeRequest,
     WatermarkConfig,
 )
 from .browser_connector import (
@@ -69,6 +77,7 @@ from .publisher import (
 )
 from .renderer import render_vertical_clip
 from .scheduler import cancel_post, enqueue_posts, execute_post, list_posts, start_scheduler, stop_scheduler
+from .transcriber import get_whisper_status, install_whisper_runtime, transcribe_clip
 
 
 @asynccontextmanager
@@ -438,7 +447,7 @@ def update_clip(project_id: str, clip_id: str, payload: ClipUpdateRequest) -> Cl
         clip.rendered_url = None
 
     if payload.words is not None:
-        clip.words = payload.words
+        clip.words = normalize_word_timings(payload.words, max_duration=clip.duration)
         clip.rendered_url = None
 
     if payload.style is not None:
@@ -512,6 +521,89 @@ def apply_style_prompt(project_id: str, clip_id: str, payload: StylePromptReques
     clip.compliance = evaluate_compliance(clip, state.source)
     _save_project(state)
     return clip
+
+
+@app.get("/api/captions/whisper/status")
+def whisper_status() -> dict:
+    """Check whether free local Whisper (faster-whisper) is installed and ready."""
+    return get_whisper_status()
+
+
+@app.post("/api/captions/whisper/install")
+async def whisper_install() -> dict:
+    """One-click install of free local faster-whisper into the current Python environment."""
+    return await asyncio.to_thread(install_whisper_runtime)
+
+
+@app.post("/api/projects/{project_id}/clips/{clip_id}/transcribe")
+async def transcribe_single_clip(
+    project_id: str,
+    clip_id: str,
+    payload: Optional[TranscribeRequest] = None,
+) -> dict:
+    """Listen to a single clip's audio with local Whisper and generate non-overlapping captions."""
+    state = _load_project(_safe_project_id(project_id))
+    clip = _get_clip(state, clip_id)
+    req = payload or TranscribeRequest()
+    try:
+        meta = await asyncio.to_thread(
+            transcribe_clip,
+            clip,
+            state.source,
+            req.model_size,
+            req.language,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Whisper transcription failed: {exc}")
+
+    clip.compliance = evaluate_compliance(clip, state.source)
+    _save_project(state)
+    return {"clip": clip, "meta": meta}
+
+
+@app.post("/api/projects/{project_id}/transcribe-all")
+async def transcribe_all_clips(
+    project_id: str,
+    payload: Optional[TranscribeRequest] = None,
+) -> dict:
+    """Auto-caption every clip in the project using local Whisper (non-overlapping timings)."""
+    state = _load_project(_safe_project_id(project_id))
+    req = payload or TranscribeRequest()
+
+    results: list[dict] = []
+    errors: list[str] = []
+    for clip in state.clips:
+        try:
+            meta = await asyncio.to_thread(
+                transcribe_clip,
+                clip,
+                state.source,
+                req.model_size,
+                req.language,
+            )
+            clip.compliance = evaluate_compliance(clip, state.source)
+            results.append({"clip_id": clip.id, **meta})
+        except RuntimeError as exc:
+            # If Whisper itself isn't installed, abort immediately with a helpful 400
+            if "not installed" in str(exc).lower():
+                raise HTTPException(status_code=400, detail=str(exc))
+            errors.append(f"{clip.id}: {exc}")
+        except Exception as exc:
+            errors.append(f"{clip.id}: {exc}")
+
+    _save_project(state)
+    return {
+        "project": state,
+        "transcribed_count": len(results),
+        "total_clips": len(state.clips),
+        "results": results,
+        "errors": errors,
+    }
+
 
 
 @app.post("/api/projects/{project_id}/clips/{clip_id}/regenerate-copy")
