@@ -10,12 +10,6 @@ from typing import Optional
 from urllib.parse import urlencode
 import httpx
 
-from .browser_connector import (
-    get_browser_connector_status,
-    is_browser_connected,
-    upload_to_instagram_via_browser,
-    upload_to_youtube_via_browser,
-)
 from .models import ClipSegment
 
 
@@ -183,29 +177,10 @@ async def fetch_connected_accounts() -> dict:
             except Exception as exc:
                 result["instagram"] = {"connected": False, "name": None, "error": str(exc)[:160]}
 
-    browser_status = get_browser_connector_status()
-    if not result["youtube"]["connected"] and browser_status["youtube"]["connected"]:
-        result["youtube"] = {
-            "connected": True,
-            "name": browser_status["youtube"]["name"] or "YouTube Channel",
-            "via": "browser",
-            "error": None,
-        }
-    elif result["youtube"]["connected"]:
+    if result["youtube"]["connected"]:
         result["youtube"]["via"] = "api"
-
-    if not result["instagram"]["connected"] and browser_status["instagram"]["connected"]:
-        result["instagram"] = {
-            "connected": True,
-            "name": browser_status["instagram"]["name"] or "Instagram Account",
-            "via": "browser",
-            "error": None,
-        }
-    elif result["instagram"]["connected"]:
+    if result["instagram"]["connected"]:
         result["instagram"]["via"] = "api"
-
-    result["playwright_installed"] = browser_status["playwright_installed"]
-    result["browser"] = browser_status
     return result
 
 
@@ -232,18 +207,19 @@ async def publish_to_youtube(
         return {"status": "error", "message": "Render the vertical MP4 first before uploading."}
 
     if not (client_id and client_secret and refresh_token):
-        if is_browser_connected("youtube"):
-            return await upload_to_youtube_via_browser(
-                mp4_path=mp4_path,
-                clip=clip,
-                privacy=privacy,
-                publish_at=publish_at,
-            )
+        if client_id and client_secret and not refresh_token:
+            return {
+                "status": "not_configured",
+                "message": (
+                    "YouTube Client ID & Client Secret are saved, but Refresh Token is missing. "
+                    "Open API Settings and paste your Refresh Token or click 'OAuth YT' to authorize."
+                ),
+            }
         return {
             "status": "not_configured",
             "message": (
-                "YouTube is not connected yet. Open Settings and click 'Connect YouTube' "
-                "to sign in directly (no Client ID or Secret needed)."
+                "YouTube API keys are not configured yet. Open API Settings and paste your "
+                "YouTube Client ID, Client Secret, and Refresh Token (or click 'OAuth YT')."
             ),
         }
 
@@ -332,13 +308,11 @@ async def publish_to_instagram(
     ig_user_id = os.getenv("INSTAGRAM_USER_ID")
 
     if not (token and ig_user_id):
-        if is_browser_connected("instagram") and mp4_path and mp4_path.exists():
-            return await upload_to_instagram_via_browser(mp4_path=mp4_path, clip=clip)
         return {
             "status": "not_configured",
             "message": (
-                "Instagram is not connected yet. Open Settings and click 'Connect Instagram' "
-                "to sign in directly (no Meta token or User ID needed)."
+                "Instagram API credentials are not configured yet. Open API Settings and paste your "
+                "Instagram Access Token and Instagram User ID."
             ),
         }
 

@@ -13,7 +13,6 @@ from typing import Optional
 from .config import EXPORTS_DIR, PROJECTS_DIR, SCHEDULE_QUEUE_PATH, atomic_write_text
 from .copywriter import generate_viral_copy
 from .models import ClipSegment, ProjectState, ScheduleCreateRequest, ScheduledPost
-from .browser_connector import is_browser_connected
 from .publisher import has_official_youtube_api, publish_to_instagram, publish_to_youtube
 from .renderer import render_vertical_clip
 from .storage import save_project_atomic
@@ -164,11 +163,10 @@ async def enqueue_posts(req: ScheduleCreateRequest) -> list[ScheduledPost]:
         queue.extend(created)
         _save_queue(queue)
 
-    # For YouTube native scheduling on future timestamps (works with BOTH official API and
-    # Quick Connect browser plugin!), upload immediately so YouTube itself publishes the video
-    # at the set time — even if the user's laptop is completely turned off!
+    # For YouTube native scheduling on future timestamps, upload immediately via YouTube Data API v3
+    # so YouTube itself publishes the video at the set time — even if your laptop is turned off.
     now = _now_utc()
-    if has_official_youtube_api() or is_browser_connected("youtube"):
+    if has_official_youtube_api():
         for post in created:
             if post.platform == "youtube" and post.use_native_yt_schedule:
                 if _parse_utc(post.scheduled_at) > now + timedelta(seconds=90):

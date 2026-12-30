@@ -635,7 +635,7 @@
                   <span class="muted-xs">·</span>
                   <span id="sched-conn-ig" class="muted-xs">IG: Not connected</span>
                 </div>
-                <button class="link-btn" id="btn-sched-open-connect" type="button">Connect Accounts</button>
+                <button class="link-btn" id="btn-sched-open-connect" type="button">API Settings</button>
               </div>
               <p class="muted-xs" style="margin-bottom:8px;" id="sched-target-label">Check clips in the left list (or schedules active clip).</p>
 
@@ -781,33 +781,45 @@
         <button class="btn-icon" id="close-settings" type="button" aria-label="Close modal">✕</button>
       </div>
       <div class="modal-body">
-        <div class="field-group" id="quick-connect-panel" style="padding:12px;border:1px solid var(--border);border-radius:10px;background:rgba(255,255,255,0.02);margin-bottom:14px;">
-          <div class="row-between" style="margin-bottom:6px;">
-            <span class="field-label-sm" style="margin:0;font-weight:600;color:var(--text);">Quick Connect Accounts (No API Keys)</span>
-            <span class="muted-xs" id="browser-plugin-badge"></span>
+        <div class="field-group" style="padding:12px;border:1px solid var(--border);border-radius:10px;background:rgba(255,255,255,0.02);margin-bottom:14px;">
+          <div class="row-between" style="margin-bottom:8px;">
+            <span class="field-label-sm" style="margin:0;font-weight:600;color:var(--text);">YouTube Shorts (Client ID &amp; Secret)</span>
+            <span class="muted-xs" id="acct-yt-status">Not configured</span>
           </div>
-          <p class="muted-xs" style="margin-bottom:10px;">Click Connect to sign in directly in a secure browser window once. ClipForge saves your session locally and auto-uploads scheduled clips — no Client ID or Secret needed.</p>
-          <div id="browser-install-row" class="hidden" style="margin-bottom:10px;">
-            <button class="btn btn-primary-subtle btn-full" id="btn-install-browser-plugin" type="button">Install Browser Plugin (1-time setup)</button>
-          </div>
-          <div class="row-between" style="padding:8px 0;border-top:1px solid var(--border);">
+          <p class="muted-xs" style="margin-bottom:10px;">Paste your Google Cloud YouTube Data API v3 Client ID and Client Secret, then paste your Refresh Token (or click <strong>OAuth YT</strong> to generate one).</p>
+          <div class="field-group controls-grid">
             <div>
-              <div style="font-size:13px;font-weight:600;">YouTube Shorts</div>
-              <div class="muted-xs" id="qc-yt-status">Not connected</div>
+              <label class="field-label-sm" for="set-yt-id">YouTube Client ID</label>
+              <input id="set-yt-id" class="input" type="password" placeholder="Paste Client ID" />
             </div>
-            <div class="row-gap">
-              <button class="btn btn-xs btn-accent" id="btn-qc-yt-connect" type="button">Connect YouTube</button>
-              <button class="btn btn-xs btn-ghost hidden" id="btn-qc-yt-disconnect" type="button">Disconnect</button>
+            <div>
+              <label class="field-label-sm" for="set-yt-secret">YouTube Client Secret</label>
+              <input id="set-yt-secret" class="input" type="password" placeholder="Paste Client Secret" />
             </div>
           </div>
-          <div class="row-between" style="padding:8px 0 2px;border-top:1px solid var(--border);">
-            <div>
-              <div style="font-size:13px;font-weight:600;">Instagram Reels</div>
-              <div class="muted-xs" id="qc-ig-status">Not connected</div>
-            </div>
+          <div class="field-group" style="margin-bottom:0;">
+            <label class="field-label-sm" for="set-yt-refresh">YouTube Refresh Token</label>
             <div class="row-gap">
-              <button class="btn btn-xs btn-accent" id="btn-qc-ig-connect" type="button">Connect Instagram</button>
-              <button class="btn btn-xs btn-ghost hidden" id="btn-qc-ig-disconnect" type="button">Disconnect</button>
+              <input id="set-yt-refresh" class="input" type="password" placeholder="Paste Refresh Token or use OAuth YT" />
+              <button class="btn btn-primary-subtle" id="btn-connect-yt" type="button" style="white-space:nowrap;">OAuth YT</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-group" style="padding:12px;border:1px solid var(--border);border-radius:10px;background:rgba(255,255,255,0.02);margin-bottom:14px;">
+          <div class="row-between" style="margin-bottom:8px;">
+            <span class="field-label-sm" style="margin:0;font-weight:600;color:var(--text);">Instagram Reels (Access Token &amp; User ID)</span>
+            <span class="muted-xs" id="acct-ig-status">Not configured</span>
+          </div>
+          <p class="muted-xs" style="margin-bottom:10px;">Paste your Meta Graph API Access Token (<code>instagram_content_publish</code>) and Instagram Business/Creator User ID.</p>
+          <div class="field-group controls-grid" style="margin-bottom:0;">
+            <div>
+              <label class="field-label-sm" for="set-ig-token">Instagram Access Token</label>
+              <input id="set-ig-token" class="input" type="password" placeholder="Paste Meta Access Token" />
+            </div>
+            <div>
+              <label class="field-label-sm" for="set-ig-user">Instagram User ID</label>
+              <input id="set-ig-user" class="input" type="text" placeholder="Paste IG User ID" />
             </div>
           </div>
         </div>
@@ -824,44 +836,6 @@
           <label class="field-label-sm" for="set-openai">OpenAI API Key (Optional)</label>
           <input id="set-openai" class="input" type="password" placeholder="Leave blank to keep current" />
         </div>
-
-        <details style="margin:10px 0 12px;border:1px solid var(--border);border-radius:8px;padding:8px 10px;">
-          <summary class="muted-xs" style="cursor:pointer;font-weight:600;">Advanced: Official API Keys (Client ID / Secret / Token)</summary>
-          <p class="muted-xs" style="margin:8px 0;">Only needed if you prefer YouTube Data API v3 (offline native scheduling) or Meta Graph API instead of Quick Connect above.</p>
-          <div class="field-group controls-grid">
-            <div>
-              <label class="field-label-sm" for="set-yt-id">YouTube Client ID</label>
-              <input id="set-yt-id" class="input" type="password" placeholder="Optional" />
-            </div>
-            <div>
-              <label class="field-label-sm" for="set-yt-secret">YouTube Client Secret</label>
-              <input id="set-yt-secret" class="input" type="password" placeholder="Optional" />
-            </div>
-          </div>
-          <div class="field-group">
-            <div class="row-between" style="margin-bottom:4px;">
-              <label class="field-label-sm" for="set-yt-refresh" style="margin:0;">YouTube Refresh Token</label>
-              <span class="muted-xs" id="acct-yt-status"></span>
-            </div>
-            <div class="row-gap">
-              <input id="set-yt-refresh" class="input" type="password" placeholder="Auto-filled by OAuth button" />
-              <button class="btn btn-primary-subtle" id="btn-connect-yt" type="button" style="white-space:nowrap;">OAuth YT</button>
-            </div>
-          </div>
-          <div class="field-group controls-grid" style="margin-bottom:0;">
-            <div>
-              <label class="field-label-sm" for="set-ig-token">Instagram Access Token</label>
-              <input id="set-ig-token" class="input" type="password" placeholder="Meta token (reels publish)" />
-            </div>
-            <div>
-              <div class="row-between" style="margin-bottom:4px;">
-                <label class="field-label-sm" for="set-ig-user" style="margin:0;">Instagram User ID</label>
-                <span class="muted-xs" id="acct-ig-status"></span>
-              </div>
-              <input id="set-ig-user" class="input" type="text" placeholder="Optional" />
-            </div>
-          </div>
-        </details>
 
         <button class="btn btn-accent btn-full" id="btn-save-settings" type="button">Save Settings</button>
       </div>

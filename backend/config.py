@@ -44,6 +44,9 @@ def get_runtime_settings() -> dict[str, object]:
     return {
         "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
         "openai_configured": bool(os.getenv("OPENAI_API_KEY")),
+        "youtube_has_client_id": bool(os.getenv("YOUTUBE_CLIENT_ID")),
+        "youtube_has_client_secret": bool(os.getenv("YOUTUBE_CLIENT_SECRET")),
+        "youtube_has_refresh_token": bool(os.getenv("YOUTUBE_REFRESH_TOKEN")),
         "youtube_oauth_ready": bool(
             os.getenv("YOUTUBE_CLIENT_ID") and os.getenv("YOUTUBE_CLIENT_SECRET")
         ),
@@ -52,6 +55,8 @@ def get_runtime_settings() -> dict[str, object]:
             and os.getenv("YOUTUBE_CLIENT_SECRET")
             and os.getenv("YOUTUBE_REFRESH_TOKEN")
         ),
+        "instagram_has_token": bool(os.getenv("INSTAGRAM_ACCESS_TOKEN")),
+        "instagram_has_user_id": bool(os.getenv("INSTAGRAM_USER_ID")),
         "instagram_configured": bool(
             os.getenv("INSTAGRAM_ACCESS_TOKEN") and os.getenv("INSTAGRAM_USER_ID")
         ),

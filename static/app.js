@@ -170,6 +170,17 @@
     if (wmField && s.watermark_channel_name && !wmField.value) {
       wmField.value = s.watermark_channel_name;
     }
+    const setSavedPlaceholder = (id, saved, fallback) => {
+      const el = $(id);
+      if (el) el.placeholder = saved ? "Saved in .env (leave blank to keep)" : fallback;
+    };
+    setSavedPlaceholder("set-yt-id", s.youtube_has_client_id, "Paste Client ID");
+    setSavedPlaceholder("set-yt-secret", s.youtube_has_client_secret, "Paste Client Secret");
+    setSavedPlaceholder("set-yt-refresh", s.youtube_has_refresh_token, "Paste Refresh Token or use OAuth YT");
+    setSavedPlaceholder("set-ig-token", s.instagram_has_token, "Paste Meta Access Token");
+    setSavedPlaceholder("set-ig-user", s.instagram_has_user_id, "Paste IG User ID");
+    setSavedPlaceholder("set-gemini", s.gemini_configured, "Leave blank to keep current");
+    setSavedPlaceholder("set-openai", s.openai_configured, "Leave blank to keep current");
   }
 
   function loadProject(project) {
@@ -1482,7 +1493,10 @@
     // Modals
     $("btn-open-ingest").addEventListener("click", () => $("modal-ingest").classList.remove("hidden"));
     $("close-ingest").addEventListener("click", () => $("modal-ingest").classList.add("hidden"));
-    $("btn-open-settings").addEventListener("click", () => $("modal-settings").classList.remove("hidden"));
+    $("btn-open-settings").addEventListener("click", () => {
+      $("modal-settings").classList.remove("hidden");
+      refreshAccountStatuses();
+    });
     $("close-settings").addEventListener("click", () => $("modal-settings").classList.add("hidden"));
     const openProjectsModal = () => {
       refreshProjectsList();
@@ -1715,6 +1729,10 @@
           body: JSON.stringify(payload),
         });
         state.settings = resp.settings;
+        ["set-gemini", "set-openai", "set-yt-id", "set-yt-secret", "set-yt-refresh", "set-ig-token", "set-ig-user"].forEach((id) => {
+          const el = $(id);
+          if (el) el.value = "";
+        });
         updateSettingsBadges();
         refreshAccountStatuses();
         $("modal-settings").classList.add("hidden");
@@ -1739,99 +1757,25 @@
             }),
           });
           state.settings = resp.settings;
+          updateSettingsBadges();
         } catch (err) {
           toast(err.message);
           return;
         }
       }
       if (!state.settings.youtube_oauth_ready) {
-        toast("Enter & save YouTube Client ID and Client Secret first.");
+        toast("Paste & save YouTube Client ID and Client Secret first.");
         return;
       }
       window.open("/api/oauth/youtube/start", "_blank", "width=540,height=680");
       toast("Complete Google sign-in in the new tab to link YouTube.");
     });
 
-    // Scheduler shortcut to open Connect Accounts modal
+    // Scheduler shortcut to open API Settings modal
     $("btn-sched-open-connect")?.addEventListener("click", () => {
       $("modal-settings")?.classList.remove("hidden");
       refreshAccountStatuses();
     });
-
-    // One-time browser plugin install button
-    $("btn-install-browser-plugin")?.addEventListener("click", async () => {
-      const btn = $("btn-install-browser-plugin");
-      if (!btn) return;
-      btn.disabled = true;
-      btn.textContent = "Installing browser plugin (1–2 min)...";
-      try {
-        const res = await api("/api/accounts/browser/install", { method: "POST" });
-        if (res.ok) {
-          toast("Browser plugin installed! Click Connect YouTube or Instagram.", "ok");
-        } else {
-          toast(res.message || "Plugin install failed.");
-        }
-      } catch (err) {
-        toast(err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "Install Browser Plugin (1-time setup)";
-        refreshAccountStatuses();
-      }
-    });
-
-    // Quick Connect & Disconnect handlers (no Client ID / Secret needed)
-    const _qcPollTimers = {};
-    const startBrowserConnect = async (platform) => {
-      const label = platform === "youtube" ? "YouTube" : "Instagram";
-      try {
-        const res = await api(`/api/accounts/browser/${platform}/connect`, { method: "POST" });
-        if (!res.started) {
-          toast(res.error || `Could not start ${label} login.`);
-          refreshAccountStatuses();
-          return;
-        }
-        toast(`Browser window opened — sign in to ${label} once to connect!`, "ok");
-        refreshAccountStatuses();
-        if (_qcPollTimers[platform]) clearInterval(_qcPollTimers[platform]);
-        let polls = 0;
-        _qcPollTimers[platform] = setInterval(async () => {
-          polls += 1;
-          await refreshAccountStatuses();
-          try {
-            const st = await api("/api/accounts/browser/status");
-            const plat = st[platform] || {};
-            if (plat.connected) {
-              clearInterval(_qcPollTimers[platform]);
-              delete _qcPollTimers[platform];
-              toast(`${label} connected (${plat.name || "Ready"})!`, "ok");
-            } else if (!plat.connecting || polls > 120) {
-              clearInterval(_qcPollTimers[platform]);
-              delete _qcPollTimers[platform];
-              if (plat.error) toast(plat.error);
-            }
-          } catch (_) {}
-        }, 2500);
-      } catch (err) {
-        toast(err.message);
-      }
-    };
-
-    const disconnectBrowser = async (platform) => {
-      const label = platform === "youtube" ? "YouTube" : "Instagram";
-      try {
-        await api(`/api/accounts/browser/${platform}/disconnect`, { method: "POST" });
-        toast(`${label} disconnected.`, "ok");
-        refreshAccountStatuses();
-      } catch (err) {
-        toast(err.message);
-      }
-    };
-
-    $("btn-qc-yt-connect")?.addEventListener("click", () => startBrowserConnect("youtube"));
-    $("btn-qc-ig-connect")?.addEventListener("click", () => startBrowserConnect("instagram"));
-    $("btn-qc-yt-disconnect")?.addEventListener("click", () => disconnectBrowser("youtube"));
-    $("btn-qc-ig-disconnect")?.addEventListener("click", () => disconnectBrowser("instagram"));
 
     // Batch clip selection bar
     $("chk-select-all-clips")?.addEventListener("change", (ev) => {
@@ -2004,71 +1948,34 @@
   async function refreshAccountStatuses() {
     try {
       const data = await api("/api/accounts/status");
-      const ytEl = $("acct-yt-status");
-      if (ytEl) {
-        ytEl.textContent = data.youtube?.connected ? `✓ ${data.youtube.name}` : "";
-        ytEl.style.color = data.youtube?.connected ? "var(--green)" : "var(--text-muted)";
-      }
-      const igEl = $("acct-ig-status");
-      if (igEl) {
-        igEl.textContent = data.instagram?.connected ? `✓ ${data.instagram.name}` : "";
-        igEl.style.color = data.instagram?.connected ? "var(--green)" : "var(--text-muted)";
-      }
-
-      const pwInstalled = Boolean(data.playwright_installed);
-      const installRow = $("browser-install-row");
-      if (installRow) installRow.classList.toggle("hidden", pwInstalled);
-      const badge = $("browser-plugin-badge");
-      if (badge) {
-        badge.textContent = pwInstalled ? "Plugin ready" : "Plugin not installed";
-        badge.style.color = pwInstalled ? "var(--green)" : "var(--text-muted)";
-      }
-
-      const br = data.browser || {};
-      const applyQC = (plat, prefix, label) => {
+      const applyApiStatus = (plat, prefix) => {
         const info = data[plat] || {};
-        const brInfo = br[plat] || {};
-        const statusEl = $(`qc-${prefix}-status`);
-        const connBtn = $(`btn-qc-${prefix}-connect`);
-        const discBtn = $(`btn-qc-${prefix}-disconnect`);
+        const el = $(`acct-${prefix}-status`);
         const schedEl = $(`sched-conn-${prefix}`);
-        const viaTag = info.via === "api" ? " (API)" : "";
+        const shortLbl = prefix.toUpperCase();
 
-        if (statusEl) {
-          if (brInfo.connecting) {
-            statusEl.textContent = "Waiting for sign-in in browser window...";
-            statusEl.style.color = "var(--accent, #fb7185)";
-          } else if (info.connected) {
-            statusEl.textContent = `✓ Connected: ${info.name || label}${viaTag}`;
-            statusEl.style.color = "var(--green)";
-          } else if (brInfo.error) {
-            statusEl.textContent = brInfo.error;
-            statusEl.style.color = "#f87171";
+        if (el) {
+          if (info.connected) {
+            el.textContent = `✓ Connected: ${info.name || "API Ready"}`;
+            el.style.color = "var(--green)";
+          } else if (info.error) {
+            el.textContent = `Error: ${info.error}`;
+            el.style.color = "#f87171";
           } else {
-            statusEl.textContent = "Not connected";
-            statusEl.style.color = "var(--text-muted)";
+            el.textContent = "Not configured";
+            el.style.color = "var(--text-muted)";
           }
         }
-        if (connBtn) {
-          connBtn.disabled = Boolean(brInfo.connecting);
-          connBtn.textContent = brInfo.connecting
-            ? "Connecting..."
-            : info.connected
-            ? `Reconnect ${label}`
-            : `Connect ${label}`;
-        }
-        if (discBtn) {
-          discBtn.classList.toggle("hidden", !brInfo.connected);
-        }
         if (schedEl) {
-          const shortLbl = prefix.toUpperCase();
-          schedEl.textContent = info.connected ? `✓ ${shortLbl}: ${info.name || "Ready"}` : `${shortLbl}: Not connected`;
+          schedEl.textContent = info.connected
+            ? `✓ ${shortLbl}: ${info.name || "API Ready"}`
+            : `${shortLbl}: Not configured`;
           schedEl.style.color = info.connected ? "var(--green)" : "var(--text-muted)";
         }
       };
 
-      applyQC("youtube", "yt", "YouTube");
-      applyQC("instagram", "ig", "Instagram");
+      applyApiStatus("youtube", "yt");
+      applyApiStatus("instagram", "ig");
     } catch (_) {}
   }
 
